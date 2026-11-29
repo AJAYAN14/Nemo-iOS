@@ -26,6 +26,12 @@ public enum AppIconOption: String, CaseIterable, Identifiable {
     case red = "Apple-red"
     /// 璨金阳光
     case yellow = "Apple-yellow"
+    /// 极简纯白
+    case custom = "Custom-1"
+    /// 霓虹紫粉
+    case custom2 = "Custom-2"
+    /// 深邃蔚蓝
+    case custom3 = "Custom-3"
 
     public var id: String { rawValue }
 
@@ -40,6 +46,9 @@ public enum AppIconOption: String, CaseIterable, Identifiable {
         case .purple: return "赛博幻紫"
         case .red: return "珊瑚暖红"
         case .yellow: return "璨金阳光"
+        case .custom: return "极简纯白"
+        case .custom2: return "霓虹紫粉"
+        case .custom3: return "深邃蔚蓝"
         }
     }
 
@@ -54,6 +63,9 @@ public enum AppIconOption: String, CaseIterable, Identifiable {
         case .purple: return "赛博流体幻紫"
         case .red: return "热烈珊瑚红"
         case .yellow: return "温暖璨金阳光"
+        case .custom: return "纯净白底极简"
+        case .custom2: return "渐变霓虹紫粉"
+        case .custom3: return "深邃渐变蔚蓝"
         }
     }
 
@@ -68,6 +80,9 @@ public enum AppIconOption: String, CaseIterable, Identifiable {
         case .purple: return "purple"
         case .red: return "red"
         case .yellow: return "yellow"
+        case .custom: return "custom"
+        case .custom2: return "custom2"
+        case .custom3: return "custom3"
         }
     }
 
@@ -93,6 +108,9 @@ public enum AppIconOption: String, CaseIterable, Identifiable {
         case .purple: return Color.purple
         case .red: return Color.red
         case .yellow: return Color.yellow
+        case .custom: return Color.primary
+        case .custom2: return Color.purple
+        case .custom3: return Color.blue
         }
     }
 }
@@ -423,7 +441,7 @@ public struct ThemeSettingsView: View {
             } header: {
                 NemoSectionHeader("应用桌面图标")
             } footer: {
-                Text("提供 8 款专为 Apple 设计的 Squircle 流体玻璃高光图标，默认采用旗舰冰蓝风格。点击可实时在桌面生效。")
+                Text("提供 \(AppIconOption.allCases.count) 款专为 Apple 设计的 Squircle 流体玻璃高光图标，默认采用旗舰冰蓝风格。点击可实时在桌面生效。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

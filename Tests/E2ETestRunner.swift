@@ -12,6 +12,7 @@ struct E2ETestRunner {
         // 1. 注册所有测试层级用例
         AuthRemediationTests.registerAll()
         AuthGuardAndStartupTests.registerAll()
+        AccountManagementTests.registerAll()
         Tier1_FeatureTests.registerAll()
         Tier2_BoundaryTests.registerAll()
         Tier3_IntegrationTests.registerAll()

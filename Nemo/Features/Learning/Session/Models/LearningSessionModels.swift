@@ -107,6 +107,8 @@ public enum LearningSessionStatus: Equatable, Sendable {
     case loading
     /// 正在学习单词（参数为卡片正反面翻转状态）
     case learning(isFlipped: Bool)
+    /// 所有剩余卡片均在冷却中且超出提前复习容差窗口
+    case waiting(untilMillis: Int64)
     /// 评分提交中，等待卡片切换过渡
     case processing
     /// 本组学习已出清并展示结算战报

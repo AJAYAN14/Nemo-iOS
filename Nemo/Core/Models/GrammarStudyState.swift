@@ -20,6 +20,26 @@ public struct GrammarStudyState: SrsItem, Codable, Sendable, Identifiable, Hasha
     public var isFavorite: Bool
     /// 用户是否跳过
     public var isSkipped: Bool
+    /// 埋藏截至的逻辑学习日（>= today 时今日不再出现，0 表示未埋藏）
+    public var buriedUntilDay: Int
+    /// 累计遗忘次数（用于水蛭防爆检测）
+    public var lapseCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case grammarId
+        case repetitionCount
+        case stability
+        case difficulty
+        case interval
+        case nextReviewDate
+        case lastReviewedDate
+        case firstLearnedDate
+        case type
+        case isFavorite
+        case isSkipped
+        case buriedUntilDay
+        case lapseCount
+    }
 
     public init(
         grammarId: Int,
@@ -32,7 +52,9 @@ public struct GrammarStudyState: SrsItem, Codable, Sendable, Identifiable, Hasha
         firstLearnedDate: Int? = nil,
         type: Int = 0,
         isFavorite: Bool = false,
-        isSkipped: Bool = false
+        isSkipped: Bool = false,
+        buriedUntilDay: Int = 0,
+        lapseCount: Int = 0
     ) {
         self.grammarId = grammarId
         self.repetitionCount = repetitionCount
@@ -45,6 +67,25 @@ public struct GrammarStudyState: SrsItem, Codable, Sendable, Identifiable, Hasha
         self.type = type
         self.isFavorite = isFavorite
         self.isSkipped = isSkipped
+        self.buriedUntilDay = buriedUntilDay
+        self.lapseCount = lapseCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.grammarId = try container.decode(Int.self, forKey: .grammarId)
+        self.repetitionCount = try container.decodeIfPresent(Int.self, forKey: .repetitionCount) ?? 0
+        self.stability = try container.decodeIfPresent(Double.self, forKey: .stability) ?? 0.0
+        self.difficulty = try container.decodeIfPresent(Double.self, forKey: .difficulty) ?? 0.0
+        self.interval = try container.decodeIfPresent(Int.self, forKey: .interval) ?? 0
+        self.nextReviewDate = try container.decodeIfPresent(Int.self, forKey: .nextReviewDate) ?? 0
+        self.lastReviewedDate = try container.decodeIfPresent(Int.self, forKey: .lastReviewedDate)
+        self.firstLearnedDate = try container.decodeIfPresent(Int.self, forKey: .firstLearnedDate)
+        self.type = try container.decodeIfPresent(Int.self, forKey: .type) ?? 0
+        self.isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        self.isSkipped = try container.decodeIfPresent(Bool.self, forKey: .isSkipped) ?? false
+        self.buriedUntilDay = try container.decodeIfPresent(Int.self, forKey: .buriedUntilDay) ?? 0
+        self.lapseCount = try container.decodeIfPresent(Int.self, forKey: .lapseCount) ?? 0
     }
 
     /// 创建全新语法卡片的默认初始状态
@@ -60,7 +101,9 @@ public struct GrammarStudyState: SrsItem, Codable, Sendable, Identifiable, Hasha
             firstLearnedDate: nil,
             type: 0,
             isFavorite: false,
-            isSkipped: false
+            isSkipped: false,
+            buriedUntilDay: 0,
+            lapseCount: 0
         )
     }
 

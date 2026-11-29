@@ -152,11 +152,15 @@ public actor LearningLocalStorage {
         return statesCache
     }
 
-    /// 筛选获取待复习单词卡片（已到期或逾期、非新卡、未跳过）
+    /// 筛选获取待复习单词卡片（已到期或逾期、非新卡、未跳过、未被今日埋藏）
     public func getDueStudyStates(today: Int) async throws -> [WordStudyState] {
         loadIfNeeded()
         let filtered = statesCache.values.filter { state in
-            state.nextReviewDate > 0 && state.nextReviewDate <= today && state.type != 0 && !state.isSkipped
+            state.nextReviewDate > 0 &&
+            state.nextReviewDate <= today &&
+            state.type != 0 &&
+            !state.isSkipped &&
+            state.buriedUntilDay < today
         }
         return filtered.sorted(by: { $0.nextReviewDate < $1.nextReviewDate })
     }
@@ -191,11 +195,15 @@ public actor LearningLocalStorage {
         return grammarStatesCache
     }
 
-    /// 筛选获取待复习语法卡片（已到期或逾期、非新卡、未跳过）
+    /// 筛选获取待复习语法卡片（已到期或逾期、非新卡、未跳过、未被今日埋藏）
     public func getDueGrammarStudyStates(today: Int) async throws -> [GrammarStudyState] {
         loadIfNeeded()
         let filtered = grammarStatesCache.values.filter { state in
-            state.nextReviewDate > 0 && state.nextReviewDate <= today && state.type != 0 && !state.isSkipped
+            state.nextReviewDate > 0 &&
+            state.nextReviewDate <= today &&
+            state.type != 0 &&
+            !state.isSkipped &&
+            state.buriedUntilDay < today
         }
         return filtered.sorted(by: { $0.nextReviewDate < $1.nextReviewDate })
     }

@@ -1,14 +1,9 @@
-//
-//  LearningSessionStore.swift
-//  Nemo
-//
-
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
 
-/// 学习会话业务中枢（遵循现代 iOS @Observable 纯原生架构，支持单词与语法双模式闭环）
+/// 学习会话业务中枢（支持单词与语法双模式、微会话调度、学习阶梯、水蛭防爆与提前复习窗口）
 @MainActor
 @Observable
 public final class LearningSessionStore {
@@ -37,6 +32,10 @@ public final class LearningSessionStore {
     public private(set) var isPlayingAudio: Bool = false
     public private(set) var playingText: String? = nil
 
+    /// 冷却等待状态下的剩余秒数与当前生效的算法配置
+    public private(set) var waitingRemainingSeconds: Int = 0
+    public private(set) var algorithmSettings: MemoryAlgorithmSettings = MemoryAlgorithmConfig.load()
+
     // MARK: - 撤销快照模型与状态
     public struct LearningUndoSnapshot: Sendable {
         public let mode: SessionMode
@@ -52,6 +51,13 @@ public final class LearningSessionStore {
         public let sessionNewCount: Int
         public let sessionReviewCount: Int
         public let sessionRelearnCount: Int
+        public let learningSteps: [Int: Int]
+        public let learningDueTimes: [Int: Int64]
+        public let previousWordState: WordStudyState?
+        public let previousGrammarState: GrammarStudyState?
+        public let dailyLearnedIncrement: Int
+        public let dailyReviewedIncrement: Int
+        public let dailyRecordDay: Int
     }
 
     public private(set) var undoSnapshot: LearningUndoSnapshot? = nil
@@ -119,6 +125,7 @@ public final class LearningSessionStore {
     }
 
     private var autoRevealTask: Task<Void, Never>? = nil
+    private var waitingTimerTask: Task<Void, Never>? = nil
 
     public var isWhiteboardEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "settings_whiteboard_enabled") }
@@ -141,7 +148,7 @@ public final class LearningSessionStore {
     public func resetDelayCountdown() {
         delayTimerTask?.cancel()
         delayTimerTask = nil
-        guard isShowAnswerDelayEnabled && !isFlipped else {
+        guard isShowAnswerDelayEnabled && !isFlipped, case .learning = status else {
             delayRemainingSeconds = 0
             return
         }
@@ -159,12 +166,12 @@ public final class LearningSessionStore {
     public func scheduleAutoRevealIfNeeded() {
         autoRevealTask?.cancel()
         autoRevealTask = nil
-        guard isAutoRevealAnswerEnabled && !isFlipped && !isSessionFinished else { return }
+        guard isAutoRevealAnswerEnabled && !isFlipped && !isSessionFinished, case .learning = status else { return }
         let durationNanos = UInt64(autoRevealSeconds) * 1_000_000_000
         autoRevealTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: durationNanos)
             guard !Task.isCancelled, let self = self else { return }
-            if !self.isFlipped && !self.isSessionFinished {
+            if !self.isFlipped && !self.isSessionFinished, case .learning = self.status {
                 self.revealAnswer()
             }
         }
@@ -174,14 +181,38 @@ public final class LearningSessionStore {
     private let dictionaryStorage: DictionaryLocalStorage
     private let learningStorage: LearningLocalStorage
     private let srsCalculator: SrsCalculatorProtocol
+    private let scheduler = LearningScheduler()
 
-    // 内部统计与任务管理
+    // 内部统计与阶段追踪
     private var sessionStartTime: Date = Date()
     private var sessionNewCount: Int = 0
     private var sessionReviewCount: Int = 0
     private var sessionRelearnCount: Int = 0
     private var advanceTask: Task<Void, Never>?
     private var itemQueueTypes: [LearningQueueType] = []
+    private var learningSteps: [Int: Int] = [:]
+    private var learningDueTimes: [Int: Int64] = [:]
+    private var lockedLearningDay: Int? = nil
+
+    private var learningStepsConfig: [Int] {
+        MemoryAlgorithmConfig.parseSteps(algorithmSettings.learningSteps)
+    }
+
+    private var relearningStepsConfig: [Int] {
+        MemoryAlgorithmConfig.parseSteps(algorithmSettings.relearningSteps)
+    }
+
+    private var currentResetHour: Int {
+        let obj = UserDefaults.standard.object(forKey: "settings_learning_day_reset_hour")
+        return obj == nil ? 4 : UserDefaults.standard.integer(forKey: "settings_learning_day_reset_hour")
+    }
+
+    private func activeLearningDay() -> Int {
+        if let locked = lockedLearningDay {
+            return locked
+        }
+        return LearningLocalStorage.getLearningDay(resetHour: currentResetHour)
+    }
 
     // MARK: - 计算属性
     public var currentWord: Word? {
@@ -217,14 +248,10 @@ public final class LearningSessionStore {
     public var currentBadgeType: CardBadgeType {
         let currentType: LearningQueueType = currentIndex < itemQueueTypes.count ? itemQueueTypes[currentIndex] : .new
         switch currentType {
-        case .new:
-            return .new
-        case .learning:
-            return .learning
-        case .review:
-            return .review
-        case .relearn:
-            return .relearn
+        case .new: return .new
+        case .learning: return .learning
+        case .review: return .review
+        case .relearn: return .relearn
         }
     }
 
@@ -235,12 +262,14 @@ public final class LearningSessionStore {
         grammars: [Grammar] = [],
         dictionaryStorage: DictionaryLocalStorage = .shared,
         learningStorage: LearningLocalStorage = .shared,
-        srsCalculator: SrsCalculatorProtocol = SrsCalculatorImpl()
+        srsCalculator: SrsCalculatorProtocol = SrsCalculatorImpl(readRetentionFromDefaults: true),
+        algorithmSettings: MemoryAlgorithmSettings? = nil
     ) {
         self.mode = mode
         self.dictionaryStorage = dictionaryStorage
         self.learningStorage = learningStorage
         self.srsCalculator = srsCalculator
+        self.algorithmSettings = algorithmSettings ?? MemoryAlgorithmConfig.load()
         self.isAutoAudioEnabled = UserDefaults.standard.bool(forKey: "settings_auto_audio_enabled")
 
         if mode == .word && !words.isEmpty {
@@ -271,14 +300,20 @@ public final class LearningSessionStore {
 
     // MARK: - 真实数据动态抽取与流转闭环
 
-    /// 从本地离线库与持久化存储动态抽取今日学习队列
+    /// 从本地离线库与持久化存储动态抽取今日微会话队列
     public func loadRealSessionData(dailyGoal: Int = 20, mode: SessionMode = .word) async {
         advanceTask?.cancel()
         advanceTask = nil
+        waitingTimerTask?.cancel()
+        waitingTimerTask = nil
+        undoSnapshot = nil
+
         self.mode = mode
         self.status = .loading
+        self.algorithmSettings = MemoryAlgorithmConfig.load()
 
-        let today = LearningLocalStorage.getLearningDay(resetHour: 4)
+        let today = LearningLocalStorage.getLearningDay(resetHour: currentResetHour)
+        self.lockedLearningDay = today
 
         if mode == .word {
             await loadRealWordData(dailyGoal: dailyGoal, today: today)
@@ -296,48 +331,80 @@ public final class LearningSessionStore {
             }
             let wordMap = Dictionary(allWords.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
 
-            // 1. 读取到期待复习卡片
-            let dueStates = try await learningStorage.getDueStudyStates(today: today)
-            var sessionWords: [Word] = []
-            var sessionTypes: [LearningQueueType] = []
-
-            for due in dueStates {
-                if let w = wordMap[due.wordId] {
-                    sessionWords.append(w)
-                    sessionTypes.append(due.type == 3 ? .relearn : .review)
-                }
-            }
-
-            // 2. 抽取未学新词（严格遵循 JLPT 等级进阶权重升序：N5 优先，同级按 ID 升序）
             let allStates = try await learningStorage.getAllStudyStates()
-            let neededNewCount = max(dailyGoal - sessionWords.count, 0)
+            let dueStates = try await learningStorage.getDueStudyStates(today: today)
+            let dueIdSet = Set(dueStates.map(\.wordId))
 
-            let sortedWords = allWords.sorted { lhs, rhs in
-                if lhs.jlptLevel.sortOrder != rhs.jlptLevel.sortOrder {
-                    return lhs.jlptLevel.sortOrder < rhs.jlptLevel.sortOrder
-                }
-                return lhs.id < rhs.id
+            let extraLearningStates = allStates.values.filter { state in
+                !dueIdSet.contains(state.wordId) &&
+                (state.type == SrsItemType.learning.rawValue || state.type == SrsItemType.relearning.rawValue) &&
+                !state.isSkipped &&
+                state.buriedUntilDay < today &&
+                state.nextReviewDate <= today
             }
 
-            if neededNewCount > 0 {
-                var newWordsFound = 0
-                for w in sortedWords {
-                    guard newWordsFound < neededNewCount else { break }
-                    if allStates[w.id] == nil {
-                        sessionWords.append(w)
-                        sessionTypes.append(.new)
-                        newWordsFound += 1
+            let combinedDueStates = dueStates + extraLearningStates
+            let todayRecord = try? await learningStorage.getTodayRecord(today: today)
+            let completedNewToday = todayRecord?.learnedWords ?? 0
+            let todayReviewedCount = todayRecord?.reviewedWords ?? 0
+
+            let isRandom = UserDefaults.standard.bool(forKey: "settings_random_extract_new_content")
+            let unlearnedWords = allWords.filter { word in
+                guard let state = allStates[word.id] else { return true }
+                return state.type == 0 && state.repetitionCount == 0 && !state.isSkipped && state.buriedUntilDay < today
+            }
+
+            let orderedNewWords: [Word]
+            if isRandom {
+                orderedNewWords = unlearnedWords.shuffled()
+            } else {
+                orderedNewWords = unlearnedWords.sorted { lhs, rhs in
+                    if lhs.jlptLevel.sortOrder != rhs.jlptLevel.sortOrder {
+                        return lhs.jlptLevel.sortOrder < rhs.jlptLevel.sortOrder
                     }
+                    return lhs.id < rhs.id
                 }
             }
 
-            // 3. 对齐 Android SessionLoader：若无到期复习也无可学新词，直接优雅进入完成空状态
-            if sessionWords.isEmpty {
+            let policy = LearningSessionPolicy(
+                fsrsAlgorithm: FsrsAlgorithm(desiredRetention: algorithmSettings.targetRetention)
+            )
+            let plan = policy.planMicroSession(
+                dueStates: combinedDueStates,
+                availableNewItems: orderedNewWords,
+                dailyGoal: dailyGoal,
+                completedNewToday: completedNewToday,
+                todayReviewedCount: todayReviewedCount,
+                settings: algorithmSettings,
+                today: today
+            )
+
+            let dueEntries: [(Word, LearningQueueType)] = plan.dueItems.compactMap { state in
+                guard let word = wordMap[state.wordId] else { return nil }
+                let queueType: LearningQueueType
+                if state.type == SrsItemType.relearning.rawValue {
+                    queueType = .relearn
+                } else if state.type == SrsItemType.learning.rawValue {
+                    queueType = .learning
+                } else {
+                    queueType = .review
+                }
+                return (word, queueType)
+            }
+
+            let newEntries: [(Word, LearningQueueType)] = plan.newItems.map { ($0, .new) }
+            let mixedEntries = policy.mixSessionItems(dueItems: dueEntries, newItems: newEntries)
+
+            if mixedEntries.isEmpty {
                 finishEmptySession()
                 return
             }
 
-            setupWordSession(words: sessionWords, types: sessionTypes, today: today)
+            setupWordSession(
+                words: mixedEntries.map(\.0),
+                types: mixedEntries.map(\.1),
+                today: today
+            )
         } catch {
             finishEmptySession()
         }
@@ -352,58 +419,92 @@ public final class LearningSessionStore {
             }
             let grammarMap = Dictionary(allGrammars.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
 
-            // 1. 读取到期待复习语法
-            let dueStates = try await learningStorage.getDueGrammarStudyStates(today: today)
-            var sessionGrammars: [Grammar] = []
-            var sessionTypes: [LearningQueueType] = []
-
-            for due in dueStates {
-                if let g = grammarMap[due.grammarId] {
-                    sessionGrammars.append(g)
-                    sessionTypes.append(due.type == 3 ? .relearn : .review)
-                }
-            }
-
-            // 2. 抽取未学新语法（严格遵循 JLPT 等级进阶权重升序：N5 优先，同级按 ID 升序）
             let allStates = try await learningStorage.getAllGrammarStudyStates()
-            let neededNewCount = max(dailyGoal - sessionGrammars.count, 0)
+            let dueStates = try await learningStorage.getDueGrammarStudyStates(today: today)
+            let dueIdSet = Set(dueStates.map(\.grammarId))
 
-            let sortedGrammars = allGrammars.sorted { lhs, rhs in
-                if lhs.jlptLevel.sortOrder != rhs.jlptLevel.sortOrder {
-                    return lhs.jlptLevel.sortOrder < rhs.jlptLevel.sortOrder
-                }
-                return lhs.id < rhs.id
+            let extraLearningStates = allStates.values.filter { state in
+                !dueIdSet.contains(state.grammarId) &&
+                (state.type == SrsItemType.learning.rawValue || state.type == SrsItemType.relearning.rawValue) &&
+                !state.isSkipped &&
+                state.buriedUntilDay < today &&
+                state.nextReviewDate <= today
             }
 
-            if neededNewCount > 0 {
-                var newGrammarsFound = 0
-                for g in sortedGrammars {
-                    guard newGrammarsFound < neededNewCount else { break }
-                    if allStates[g.id] == nil {
-                        sessionGrammars.append(g)
-                        sessionTypes.append(.new)
-                        newGrammarsFound += 1
+            let combinedDueStates = dueStates + extraLearningStates
+            let todayRecord = try? await learningStorage.getTodayRecord(today: today)
+            let completedNewToday = todayRecord?.learnedGrammars ?? 0
+            let todayReviewedCount = todayRecord?.reviewedGrammars ?? 0
+
+            let isRandom = UserDefaults.standard.bool(forKey: "settings_random_extract_new_content")
+            let unlearnedGrammars = allGrammars.filter { grammar in
+                guard let state = allStates[grammar.id] else { return true }
+                return state.type == 0 && state.repetitionCount == 0 && !state.isSkipped && state.buriedUntilDay < today
+            }
+
+            let orderedNewGrammars: [Grammar]
+            if isRandom {
+                orderedNewGrammars = unlearnedGrammars.shuffled()
+            } else {
+                orderedNewGrammars = unlearnedGrammars.sorted { lhs, rhs in
+                    if lhs.jlptLevel.sortOrder != rhs.jlptLevel.sortOrder {
+                        return lhs.jlptLevel.sortOrder < rhs.jlptLevel.sortOrder
                     }
+                    return lhs.id < rhs.id
                 }
             }
 
-            // 3. 对齐 Android SessionLoader：若无可学语法，直接优雅进入完成空状态
-            if sessionGrammars.isEmpty {
+            let policy = LearningSessionPolicy(
+                fsrsAlgorithm: FsrsAlgorithm(desiredRetention: algorithmSettings.targetRetention)
+            )
+            let plan = policy.planMicroSession(
+                dueStates: combinedDueStates,
+                availableNewItems: orderedNewGrammars,
+                dailyGoal: dailyGoal,
+                completedNewToday: completedNewToday,
+                todayReviewedCount: todayReviewedCount,
+                settings: algorithmSettings,
+                today: today
+            )
+
+            let dueEntries: [(Grammar, LearningQueueType)] = plan.dueItems.compactMap { state in
+                guard let grammar = grammarMap[state.grammarId] else { return nil }
+                let queueType: LearningQueueType
+                if state.type == SrsItemType.relearning.rawValue {
+                    queueType = .relearn
+                } else if state.type == SrsItemType.learning.rawValue {
+                    queueType = .learning
+                } else {
+                    queueType = .review
+                }
+                return (grammar, queueType)
+            }
+
+            let newEntries: [(Grammar, LearningQueueType)] = plan.newItems.map { ($0, .new) }
+            let mixedEntries = policy.mixSessionItems(dueItems: dueEntries, newItems: newEntries)
+
+            if mixedEntries.isEmpty {
                 finishEmptySession()
                 return
             }
 
-            setupGrammarSession(grammars: sessionGrammars, types: sessionTypes, today: today)
+            setupGrammarSession(
+                grammars: mixedEntries.map(\.0),
+                types: mixedEntries.map(\.1),
+                today: today
+            )
         } catch {
             finishEmptySession()
         }
     }
 
-    /// 对齐 Android SessionLoader 完成状态：无数据时优雅呈现完成看板，严禁注入假数据
+    /// 会话无可用数据时优雅进入完成结算看板
     private func finishEmptySession() {
         self.wordsQueue = []
         self.grammarsQueue = []
         self.itemQueueTypes = []
+        self.learningSteps = [:]
+        self.learningDueTimes = [:]
         self.totalSessionCount = 0
         self.completedCount = 0
         self.currentIndex = 0
@@ -424,9 +525,12 @@ public final class LearningSessionStore {
     }
 
     private func setupWordSession(words: [Word], types: [LearningQueueType], today: Int) {
+        self.lockedLearningDay = today
         self.wordsQueue = words
         self.grammarsQueue = []
         self.itemQueueTypes = types
+        self.learningSteps = [:]
+        self.learningDueTimes = [:]
         self.totalSessionCount = words.count
         self.completedCount = 0
         self.currentIndex = 0
@@ -439,8 +543,9 @@ public final class LearningSessionStore {
         self.sessionReviewCount = 0
         self.sessionRelearnCount = 0
         self.stats = nil
+        self.waitingRemainingSeconds = 0
 
-        updateInitialQueueCounts(from: types)
+        recalculateQueueCounts()
 
         Task { @MainActor in
             await prepareIntervalsForCurrentItem()
@@ -451,9 +556,12 @@ public final class LearningSessionStore {
     }
 
     private func setupGrammarSession(grammars: [Grammar], types: [LearningQueueType], today: Int) {
+        self.lockedLearningDay = today
         self.wordsQueue = []
         self.grammarsQueue = grammars
         self.itemQueueTypes = types
+        self.learningSteps = [:]
+        self.learningDueTimes = [:]
         self.totalSessionCount = grammars.count
         self.completedCount = 0
         self.currentIndex = 0
@@ -466,8 +574,9 @@ public final class LearningSessionStore {
         self.sessionReviewCount = 0
         self.sessionRelearnCount = 0
         self.stats = nil
+        self.waitingRemainingSeconds = 0
 
-        updateInitialQueueCounts(from: types)
+        recalculateQueueCounts()
 
         Task { @MainActor in
             await prepareIntervalsForCurrentItem()
@@ -477,17 +586,20 @@ public final class LearningSessionStore {
         }
     }
 
-    private func updateInitialQueueCounts(from types: [LearningQueueType]) {
+    private func recalculateQueueCounts() {
         var newCount = 0
         var learningCount = 0
         var reviewCount = 0
         var relearnCount = 0
-        for t in types {
-            switch t {
-            case .new: newCount += 1
-            case .learning: learningCount += 1
-            case .review: reviewCount += 1
-            case .relearn: relearnCount += 1
+        let start = max(0, currentIndex)
+        if start < itemQueueTypes.count {
+            for idx in start..<itemQueueTypes.count {
+                switch itemQueueTypes[idx] {
+                case .new: newCount += 1
+                case .learning: learningCount += 1
+                case .review: reviewCount += 1
+                case .relearn: relearnCount += 1
+                }
             }
         }
         self.queueCounts = QueueCountState(
@@ -507,7 +619,7 @@ public final class LearningSessionStore {
         setupWordSession(
             words: words,
             types: Array(repeating: .new, count: words.count),
-            today: LearningLocalStorage.getLearningDay(resetHour: 4)
+            today: activeLearningDay()
         )
     }
 
@@ -518,7 +630,7 @@ public final class LearningSessionStore {
         setupGrammarSession(
             grammars: grammars,
             types: Array(repeating: .new, count: grammars.count),
-            today: LearningLocalStorage.getLearningDay(resetHour: 4)
+            today: activeLearningDay()
         )
     }
 
@@ -563,115 +675,502 @@ public final class LearningSessionStore {
         isPlayingAudio = false
         playingText = nil
 
-        saveUndoSnapshot()
         autoRevealTask?.cancel()
         autoRevealTask = nil
         delayTimerTask?.cancel()
         delayTimerTask = nil
         delayRemainingSeconds = 0
+        waitingTimerTask?.cancel()
+        waitingTimerTask = nil
 
         advanceTask?.cancel()
         advanceTask = nil
 
         triggerHaptic(for: quality)
-
-        let currentType: LearningQueueType = currentIndex < itemQueueTypes.count ? itemQueueTypes[currentIndex] : .new
-        decrementQueueCount(for: currentType)
-
-        let today = LearningLocalStorage.getLearningDay(resetHour: 4)
-        let isNew = (currentType == .new)
-        let isReview = (currentType == .review || currentType == .relearn)
-
-        switch quality {
-        case .again:
-            currentCombo = 0
-            sessionRelearnCount += 1
-            if mode == .word, let word = currentWord {
-                wordsQueue.append(word)
-            } else if mode == .grammar, let grammar = currentGrammar {
-                grammarsQueue.append(grammar)
-            }
-            itemQueueTypes.append(.relearn)
-            queueCounts.relearnCount += 1
-            totalSessionCount += 1
-        case .hard:
-            currentCombo = 0
-            sessionReviewCount += 1
-        case .good:
-            currentCombo += 1
-            maxCombo = max(maxCombo, currentCombo)
-            sessionReviewCount += 1
-        case .easy:
-            currentCombo += 1
-            maxCombo = max(maxCombo, currentCombo)
-            sessionNewCount += 1
-        }
-
-        completedCount += 1
         status = .processing
 
-        // 异步状态推演并原子写盘
+        advanceTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.processRating(quality)
+        }
+    }
+
+    private func processRating(_ quality: SRSRatingQuality) async {
+        let today = activeLearningDay()
+        let currentType: LearningQueueType = currentIndex < itemQueueTypes.count ? itemQueueTypes[currentIndex] : .new
+
         if mode == .word, let word = currentWord {
-            Task { [weak self] in
-                guard let self else { return }
-                var state = (try? await self.learningStorage.getStudyState(wordId: word.id)) ?? WordStudyState.newCard(wordId: word.id)
-                let result = self.srsCalculator.calculate(item: state, ratingQuality: quality, today: today, itemId: word.id)
-                state.update(with: result)
-                try? await self.learningStorage.saveStudyState(state)
-                try? await self.learningStorage.recordDailyStudy(
-                    learnedWordsIncrement: isNew ? 1 : 0,
-                    reviewedWordsIncrement: isReview ? 1 : 0,
+            let previousState = try? await learningStorage.getStudyState(wordId: word.id)
+            var state = previousState ?? WordStudyState.newCard(wordId: word.id)
+            let isNewCard = state.repetitionCount == 0
+            let currentStep = learningSteps[word.id]
+            let isLearningMode = isNewCard || currentStep != nil
+
+            var learnedDelta = 0
+            var reviewedDelta = 0
+
+            switch quality {
+            case .again:
+                currentCombo = 0
+                sessionRelearnCount += 1
+                let stepConfig = isNewCard ? learningStepsConfig : relearningStepsConfig
+                let schedule = scheduler.scheduleFailure(
+                    currentLapseCount: state.lapseCount,
+                    stepConfig: stepConfig,
+                    leechThreshold: algorithmSettings.leechThreshold
+                )
+                state.lapseCount += 1
+
+                switch schedule {
+                case .leech(let totalLapses):
+                    learningSteps.removeValue(forKey: word.id)
+                    learningDueTimes.removeValue(forKey: word.id)
+                    if algorithmSettings.leechAction == .buryToday {
+                        state.buriedUntilDay = today
+                        showToast("已埋藏顽固卡片: \(word.japanese) (今日不再出现)")
+                    } else {
+                        state.isSkipped = true
+                        showToast("已冻结顽固卡片: \(word.japanese) (累计遗忘 \(totalLapses) 次)")
+                    }
+                    try? await learningStorage.saveStudyState(state)
+                    saveUndoSnapshot(
+                        previousWordState: previousState,
+                        previousGrammarState: nil,
+                        learnedDelta: 0,
+                        reviewedDelta: 0,
+                        day: today
+                    )
+                    await removeCurrentWordAndSelectNext()
+
+                case .requeue(let nextStep, let dueMillis, _):
+                    let srsResult = srsCalculator.calculate(item: state, ratingQuality: .again, today: today, itemId: word.id)
+                    state.update(with: srsResult)
+                    state.type = isNewCard ? SrsItemType.learning.rawValue : SrsItemType.relearning.rawValue
+                    try? await learningStorage.saveStudyState(state)
+
+                    learningSteps[word.id] = nextStep
+                    learningDueTimes[word.id] = dueMillis
+                    saveUndoSnapshot(
+                        previousWordState: previousState,
+                        previousGrammarState: nil,
+                        learnedDelta: 0,
+                        reviewedDelta: 0,
+                        day: today
+                    )
+                    await requeueCurrentWordAndSelectNext(
+                        updatedType: isNewCard ? .learning : .relearn
+                    )
+
+                case .graduate:
+                    break
+                }
+
+            case .hard, .good:
+                if quality == .hard {
+                    currentCombo = 0
+                } else {
+                    currentCombo += 1
+                    maxCombo = max(maxCombo, currentCombo)
+                }
+
+                if isLearningMode {
+                    let stepConfig = isNewCard ? learningStepsConfig : relearningStepsConfig
+                    let schedule = scheduler.schedulePass(
+                        rating: quality,
+                        currentStep: currentStep ?? 0,
+                        stepConfig: stepConfig
+                    )
+                    switch schedule {
+                    case .requeue(let nextStep, let dueMillis, _):
+                        learningSteps[word.id] = nextStep
+                        learningDueTimes[word.id] = dueMillis
+                        saveUndoSnapshot(
+                            previousWordState: previousState,
+                            previousGrammarState: nil,
+                            learnedDelta: 0,
+                            reviewedDelta: 0,
+                            day: today
+                        )
+                        await requeueCurrentWordAndSelectNext(
+                            updatedType: isNewCard ? .learning : currentType
+                        )
+
+                    case .graduate:
+                        learningSteps.removeValue(forKey: word.id)
+                        learningDueTimes.removeValue(forKey: word.id)
+                        if !isNewCard {
+                            let safeInterval = max(state.interval, 1)
+                            state.type = SrsItemType.review.rawValue
+                            state.interval = safeInterval
+                            state.repetitionCount += 1
+                            state.lastReviewedDate = today
+                            state.nextReviewDate = today + safeInterval
+                            reviewedDelta = 1
+                            sessionReviewCount += 1
+                        } else {
+                            let srsResult = srsCalculator.calculate(item: state, ratingQuality: quality, today: today, itemId: word.id)
+                            state.update(with: srsResult)
+                            state.type = SrsItemType.review.rawValue
+                            learnedDelta = 1
+                            sessionNewCount += 1
+                        }
+                        completedCount += 1
+                        try? await learningStorage.saveStudyState(state)
+                        try? await learningStorage.recordDailyStudy(
+                            learnedWordsIncrement: learnedDelta,
+                            reviewedWordsIncrement: reviewedDelta,
+                            learnedGrammarsIncrement: 0,
+                            reviewedGrammarsIncrement: 0,
+                            date: today
+                        )
+                        saveUndoSnapshot(
+                            previousWordState: previousState,
+                            previousGrammarState: nil,
+                            learnedDelta: learnedDelta,
+                            reviewedDelta: reviewedDelta,
+                            day: today
+                        )
+                        await removeCurrentWordAndSelectNext()
+
+                    case .leech:
+                        break
+                    }
+                } else {
+                    sessionReviewCount += 1
+                    reviewedDelta = 1
+                    completedCount += 1
+                    let srsResult = srsCalculator.calculate(item: state, ratingQuality: quality, today: today, itemId: word.id)
+                    state.update(with: srsResult)
+                    state.type = SrsItemType.review.rawValue
+                    try? await learningStorage.saveStudyState(state)
+                    try? await learningStorage.recordDailyStudy(
+                        learnedWordsIncrement: 0,
+                        reviewedWordsIncrement: 1,
+                        learnedGrammarsIncrement: 0,
+                        reviewedGrammarsIncrement: 0,
+                        date: today
+                    )
+                    saveUndoSnapshot(
+                        previousWordState: previousState,
+                        previousGrammarState: nil,
+                        learnedDelta: 0,
+                        reviewedDelta: 1,
+                        day: today
+                    )
+                    await removeCurrentWordAndSelectNext()
+                }
+
+            case .easy:
+                currentCombo += 1
+                maxCombo = max(maxCombo, currentCombo)
+                learningSteps.removeValue(forKey: word.id)
+                learningDueTimes.removeValue(forKey: word.id)
+
+                if isNewCard {
+                    learnedDelta = 1
+                    sessionNewCount += 1
+                } else {
+                    reviewedDelta = 1
+                    sessionReviewCount += 1
+                }
+                completedCount += 1
+
+                let srsResult = srsCalculator.calculate(item: state, ratingQuality: .easy, today: today, itemId: word.id)
+                state.update(with: srsResult)
+                state.type = SrsItemType.review.rawValue
+                try? await learningStorage.saveStudyState(state)
+                try? await learningStorage.recordDailyStudy(
+                    learnedWordsIncrement: learnedDelta,
+                    reviewedWordsIncrement: reviewedDelta,
                     learnedGrammarsIncrement: 0,
                     reviewedGrammarsIncrement: 0,
                     date: today
                 )
+                saveUndoSnapshot(
+                    previousWordState: previousState,
+                    previousGrammarState: nil,
+                    learnedDelta: learnedDelta,
+                    reviewedDelta: reviewedDelta,
+                    day: today
+                )
+                await removeCurrentWordAndSelectNext()
             }
         } else if mode == .grammar, let grammar = currentGrammar {
-            Task { [weak self] in
-                guard let self else { return }
-                var state = (try? await self.learningStorage.getGrammarStudyState(grammarId: grammar.id)) ?? GrammarStudyState.newCard(grammarId: grammar.id)
-                let result = self.srsCalculator.calculate(item: state, ratingQuality: quality, today: today, itemId: grammar.id)
-                state.update(with: result)
-                try? await self.learningStorage.saveGrammarStudyState(state)
-                try? await self.learningStorage.recordDailyStudy(
+            let previousState = try? await learningStorage.getGrammarStudyState(grammarId: grammar.id)
+            var state = previousState ?? GrammarStudyState.newCard(grammarId: grammar.id)
+            let isNewCard = state.repetitionCount == 0
+            let currentStep = learningSteps[grammar.id]
+            let isLearningMode = isNewCard || currentStep != nil
+
+            var learnedDelta = 0
+            var reviewedDelta = 0
+
+            switch quality {
+            case .again:
+                currentCombo = 0
+                sessionRelearnCount += 1
+                let stepConfig = isNewCard ? learningStepsConfig : relearningStepsConfig
+                let schedule = scheduler.scheduleFailure(
+                    currentLapseCount: state.lapseCount,
+                    stepConfig: stepConfig,
+                    leechThreshold: algorithmSettings.leechThreshold
+                )
+                state.lapseCount += 1
+
+                switch schedule {
+                case .leech(let totalLapses):
+                    learningSteps.removeValue(forKey: grammar.id)
+                    learningDueTimes.removeValue(forKey: grammar.id)
+                    if algorithmSettings.leechAction == .buryToday {
+                        state.buriedUntilDay = today
+                        showToast("已埋藏顽固卡片: \(grammar.title) (今日不再出现)")
+                    } else {
+                        state.isSkipped = true
+                        showToast("已冻结顽固卡片: \(grammar.title) (累计遗忘 \(totalLapses) 次)")
+                    }
+                    try? await learningStorage.saveGrammarStudyState(state)
+                    saveUndoSnapshot(
+                        previousWordState: nil,
+                        previousGrammarState: previousState,
+                        learnedDelta: 0,
+                        reviewedDelta: 0,
+                        day: today
+                    )
+                    await removeCurrentGrammarAndSelectNext()
+
+                case .requeue(let nextStep, let dueMillis, _):
+                    let srsResult = srsCalculator.calculate(item: state, ratingQuality: .again, today: today, itemId: grammar.id)
+                    state.update(with: srsResult)
+                    state.type = isNewCard ? SrsItemType.learning.rawValue : SrsItemType.relearning.rawValue
+                    try? await learningStorage.saveGrammarStudyState(state)
+
+                    learningSteps[grammar.id] = nextStep
+                    learningDueTimes[grammar.id] = dueMillis
+                    saveUndoSnapshot(
+                        previousWordState: nil,
+                        previousGrammarState: previousState,
+                        learnedDelta: 0,
+                        reviewedDelta: 0,
+                        day: today
+                    )
+                    await requeueCurrentGrammarAndSelectNext(
+                        updatedType: isNewCard ? .learning : .relearn
+                    )
+
+                case .graduate:
+                    break
+                }
+
+            case .hard, .good:
+                if quality == .hard {
+                    currentCombo = 0
+                } else {
+                    currentCombo += 1
+                    maxCombo = max(maxCombo, currentCombo)
+                }
+
+                if isLearningMode {
+                    let stepConfig = isNewCard ? learningStepsConfig : relearningStepsConfig
+                    let schedule = scheduler.schedulePass(
+                        rating: quality,
+                        currentStep: currentStep ?? 0,
+                        stepConfig: stepConfig
+                    )
+                    switch schedule {
+                    case .requeue(let nextStep, let dueMillis, _):
+                        learningSteps[grammar.id] = nextStep
+                        learningDueTimes[grammar.id] = dueMillis
+                        saveUndoSnapshot(
+                            previousWordState: nil,
+                            previousGrammarState: previousState,
+                            learnedDelta: 0,
+                            reviewedDelta: 0,
+                            day: today
+                        )
+                        await requeueCurrentGrammarAndSelectNext(
+                            updatedType: isNewCard ? .learning : currentType
+                        )
+
+                    case .graduate:
+                        learningSteps.removeValue(forKey: grammar.id)
+                        learningDueTimes.removeValue(forKey: grammar.id)
+                        if !isNewCard {
+                            let safeInterval = max(state.interval, 1)
+                            state.type = SrsItemType.review.rawValue
+                            state.interval = safeInterval
+                            state.repetitionCount += 1
+                            state.lastReviewedDate = today
+                            state.nextReviewDate = today + safeInterval
+                            reviewedDelta = 1
+                            sessionReviewCount += 1
+                        } else {
+                            let srsResult = srsCalculator.calculate(item: state, ratingQuality: quality, today: today, itemId: grammar.id)
+                            state.update(with: srsResult)
+                            state.type = SrsItemType.review.rawValue
+                            learnedDelta = 1
+                            sessionNewCount += 1
+                        }
+                        completedCount += 1
+                        try? await learningStorage.saveGrammarStudyState(state)
+                        try? await learningStorage.recordDailyStudy(
+                            learnedWordsIncrement: 0,
+                            reviewedWordsIncrement: 0,
+                            learnedGrammarsIncrement: learnedDelta,
+                            reviewedGrammarsIncrement: reviewedDelta,
+                            date: today
+                        )
+                        saveUndoSnapshot(
+                            previousWordState: nil,
+                            previousGrammarState: previousState,
+                            learnedDelta: learnedDelta,
+                            reviewedDelta: reviewedDelta,
+                            day: today
+                        )
+                        await removeCurrentGrammarAndSelectNext()
+
+                    case .leech:
+                        break
+                    }
+                } else {
+                    sessionReviewCount += 1
+                    reviewedDelta = 1
+                    completedCount += 1
+                    let srsResult = srsCalculator.calculate(item: state, ratingQuality: quality, today: today, itemId: grammar.id)
+                    state.update(with: srsResult)
+                    state.type = SrsItemType.review.rawValue
+                    try? await learningStorage.saveGrammarStudyState(state)
+                    try? await learningStorage.recordDailyStudy(
+                        learnedWordsIncrement: 0,
+                        reviewedWordsIncrement: 0,
+                        learnedGrammarsIncrement: 0,
+                        reviewedGrammarsIncrement: 1,
+                        date: today
+                    )
+                    saveUndoSnapshot(
+                        previousWordState: nil,
+                        previousGrammarState: previousState,
+                        learnedDelta: 0,
+                        reviewedDelta: 1,
+                        day: today
+                    )
+                    await removeCurrentGrammarAndSelectNext()
+                }
+
+            case .easy:
+                currentCombo += 1
+                maxCombo = max(maxCombo, currentCombo)
+                learningSteps.removeValue(forKey: grammar.id)
+                learningDueTimes.removeValue(forKey: grammar.id)
+
+                if isNewCard {
+                    learnedDelta = 1
+                    sessionNewCount += 1
+                } else {
+                    reviewedDelta = 1
+                    sessionReviewCount += 1
+                }
+                completedCount += 1
+
+                let srsResult = srsCalculator.calculate(item: state, ratingQuality: .easy, today: today, itemId: grammar.id)
+                state.update(with: srsResult)
+                state.type = SrsItemType.review.rawValue
+                try? await learningStorage.saveGrammarStudyState(state)
+                try? await learningStorage.recordDailyStudy(
                     learnedWordsIncrement: 0,
                     reviewedWordsIncrement: 0,
-                    learnedGrammarsIncrement: isNew ? 1 : 0,
-                    reviewedGrammarsIncrement: isReview ? 1 : 0,
+                    learnedGrammarsIncrement: learnedDelta,
+                    reviewedGrammarsIncrement: reviewedDelta,
                     date: today
                 )
+                saveUndoSnapshot(
+                    previousWordState: nil,
+                    previousGrammarState: previousState,
+                    learnedDelta: learnedDelta,
+                    reviewedDelta: reviewedDelta,
+                    day: today
+                )
+                await removeCurrentGrammarAndSelectNext()
             }
         }
-
-        advanceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            guard !Task.isCancelled, let self else { return }
-            await self.advanceToNextItem()
-        }
     }
 
-    private func decrementQueueCount(for type: LearningQueueType) {
-        switch type {
-        case .new:
-            if queueCounts.newCount > 0 { queueCounts.newCount -= 1 }
-        case .learning:
-            if queueCounts.learningCount > 0 { queueCounts.learningCount -= 1 }
-        case .review:
-            if queueCounts.reviewCount > 0 { queueCounts.reviewCount -= 1 }
-        case .relearn:
-            if queueCounts.relearnCount > 0 { queueCounts.relearnCount -= 1 }
-        }
+    // MARK: - 队列重排与时间感知选择
+
+    private struct QueuedWordEntry: Equatable, Sendable {
+        let word: Word
+        let queueType: LearningQueueType
     }
 
-    private func advanceToNextItem() async {
-        advanceTask = nil
-        currentIndex += 1
-        isFlipped = false
+    private struct QueuedGrammarEntry: Equatable, Sendable {
+        let grammar: Grammar
+        let queueType: LearningQueueType
+    }
 
-        let queueCount = mode == .word ? wordsQueue.count : grammarsQueue.count
-        if currentIndex >= queueCount {
+    private func requeueCurrentWordAndSelectNext(updatedType: LearningQueueType) async {
+        guard currentIndex >= 0 && currentIndex < wordsQueue.count else {
             await finishSession()
-        } else {
+            return
+        }
+        let entries = zip(wordsQueue, itemQueueTypes).map { QueuedWordEntry(word: $0.0, queueType: $0.1) }
+        let targetEntry = QueuedWordEntry(word: wordsQueue[currentIndex], queueType: updatedType)
+        let nowMillis = LearningScheduler.currentEpochMillis()
+
+        let reordered = scheduler.reorderQueueAnkiStyle(
+            items: entries,
+            currentIndex: currentIndex,
+            itemToRequeue: targetEntry,
+            getDueTime: { self.learningDueTimes[$0.word.id] ?? 0 },
+            nowMillis: nowMillis
+        )
+        wordsQueue = reordered.map(\.word)
+        itemQueueTypes = reordered.map(\.queueType)
+        await selectWordEntry(nowMillis: nowMillis)
+    }
+
+    private func removeCurrentWordAndSelectNext() async {
+        if currentIndex >= 0 && currentIndex < wordsQueue.count {
+            wordsQueue.remove(at: currentIndex)
+        }
+        if currentIndex >= 0 && currentIndex < itemQueueTypes.count {
+            itemQueueTypes.remove(at: currentIndex)
+        }
+
+        let nowMillis = LearningScheduler.currentEpochMillis()
+        let entries = zip(wordsQueue, itemQueueTypes).map { QueuedWordEntry(word: $0.0, queueType: $0.1) }
+        let sorted = scheduler.sortAnkiStyle(
+            items: entries,
+            getDueTime: { self.learningDueTimes[$0.word.id] ?? 0 },
+            nowMillis: nowMillis
+        )
+        wordsQueue = sorted.map(\.word)
+        itemQueueTypes = sorted.map(\.queueType)
+        await selectWordEntry(nowMillis: nowMillis)
+    }
+
+    private func selectWordEntry(nowMillis: Int64) async {
+        let entries = zip(wordsQueue, itemQueueTypes).map { QueuedWordEntry(word: $0.0, queueType: $0.1) }
+        let learnAheadMs = Int64(algorithmSettings.learnAheadLimitMinutes) * 60_000
+        let selection = scheduler.selectNextItem(
+            items: entries,
+            getDueTime: { self.learningDueTimes[$0.word.id] ?? 0 },
+            nowMillis: nowMillis,
+            learnAheadLimitMillis: learnAheadMs,
+            preferredIndex: 0
+        )
+
+        switch selection {
+        case .empty:
+            await finishSession()
+        case .wait(let untilMillis):
+            enterWaitingState(untilMillis: untilMillis, nowMillis: nowMillis)
+        case .next(let idx, let entry):
+            if (learningDueTimes[entry.word.id] ?? 0) > nowMillis {
+                learningDueTimes.removeValue(forKey: entry.word.id)
+            }
+            currentIndex = idx
+            isFlipped = false
+            waitingRemainingSeconds = 0
+            recalculateQueueCounts()
             await prepareIntervalsForCurrentItem()
             status = .learning(isFlipped: false)
             resetDelayCountdown()
@@ -679,15 +1178,160 @@ public final class LearningSessionStore {
         }
     }
 
+    private func requeueCurrentGrammarAndSelectNext(updatedType: LearningQueueType) async {
+        guard currentIndex >= 0 && currentIndex < grammarsQueue.count else {
+            await finishSession()
+            return
+        }
+        let entries = zip(grammarsQueue, itemQueueTypes).map { QueuedGrammarEntry(grammar: $0.0, queueType: $0.1) }
+        let targetEntry = QueuedGrammarEntry(grammar: grammarsQueue[currentIndex], queueType: updatedType)
+        let nowMillis = LearningScheduler.currentEpochMillis()
+
+        let reordered = scheduler.reorderQueueAnkiStyle(
+            items: entries,
+            currentIndex: currentIndex,
+            itemToRequeue: targetEntry,
+            getDueTime: { self.learningDueTimes[$0.grammar.id] ?? 0 },
+            nowMillis: nowMillis
+        )
+        grammarsQueue = reordered.map(\.grammar)
+        itemQueueTypes = reordered.map(\.queueType)
+        await selectGrammarEntry(nowMillis: nowMillis)
+    }
+
+    private func removeCurrentGrammarAndSelectNext() async {
+        if currentIndex >= 0 && currentIndex < grammarsQueue.count {
+            grammarsQueue.remove(at: currentIndex)
+        }
+        if currentIndex >= 0 && currentIndex < itemQueueTypes.count {
+            itemQueueTypes.remove(at: currentIndex)
+        }
+
+        let nowMillis = LearningScheduler.currentEpochMillis()
+        let entries = zip(grammarsQueue, itemQueueTypes).map { QueuedGrammarEntry(grammar: $0.0, queueType: $0.1) }
+        let sorted = scheduler.sortAnkiStyle(
+            items: entries,
+            getDueTime: { self.learningDueTimes[$0.grammar.id] ?? 0 },
+            nowMillis: nowMillis
+        )
+        grammarsQueue = sorted.map(\.grammar)
+        itemQueueTypes = sorted.map(\.queueType)
+        await selectGrammarEntry(nowMillis: nowMillis)
+    }
+
+    private func selectGrammarEntry(nowMillis: Int64) async {
+        let entries = zip(grammarsQueue, itemQueueTypes).map { QueuedGrammarEntry(grammar: $0.0, queueType: $0.1) }
+        let learnAheadMs = Int64(algorithmSettings.learnAheadLimitMinutes) * 60_000
+        let selection = scheduler.selectNextItem(
+            items: entries,
+            getDueTime: { self.learningDueTimes[$0.grammar.id] ?? 0 },
+            nowMillis: nowMillis,
+            learnAheadLimitMillis: learnAheadMs,
+            preferredIndex: 0
+        )
+
+        switch selection {
+        case .empty:
+            await finishSession()
+        case .wait(let untilMillis):
+            enterWaitingState(untilMillis: untilMillis, nowMillis: nowMillis)
+        case .next(let idx, let entry):
+            if (learningDueTimes[entry.grammar.id] ?? 0) > nowMillis {
+                learningDueTimes.removeValue(forKey: entry.grammar.id)
+            }
+            currentIndex = idx
+            isFlipped = false
+            waitingRemainingSeconds = 0
+            recalculateQueueCounts()
+            await prepareIntervalsForCurrentItem()
+            status = .learning(isFlipped: false)
+            resetDelayCountdown()
+            scheduleAutoRevealIfNeeded()
+        }
+    }
+
+    private func enterWaitingState(untilMillis: Int64, nowMillis: Int64) {
+        waitingTimerTask?.cancel()
+        waitingTimerTask = nil
+
+        let remainSec = max(Int((untilMillis - nowMillis + 999) / 1000), 1)
+        waitingRemainingSeconds = remainSec
+        status = .waiting(untilMillis: untilMillis)
+        recalculateQueueCounts()
+
+        waitingTimerTask = Task { @MainActor [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if self.waitingRemainingSeconds <= 1 {
+                    self.waitingRemainingSeconds = 0
+                    await self.resumeFromWaiting()
+                    return
+                }
+                self.waitingRemainingSeconds -= 1
+            }
+        }
+    }
+
+    /// 解除冷却等待并立即提前学习当前队列卡片
+    public func resumeFromWaiting() async {
+        waitingTimerTask?.cancel()
+        waitingTimerTask = nil
+        waitingRemainingSeconds = 0
+
+        if mode == .word {
+            let entries = zip(wordsQueue, itemQueueTypes).map { QueuedWordEntry(word: $0.0, queueType: $0.1) }
+            let sorted = scheduler.sortAnkiStyle(
+                items: entries,
+                getDueTime: { self.learningDueTimes[$0.word.id] ?? 0 },
+                nowMillis: Int64.max
+            )
+            for item in sorted {
+                learningDueTimes.removeValue(forKey: item.word.id)
+            }
+            wordsQueue = sorted.map(\.word)
+            itemQueueTypes = sorted.map(\.queueType)
+        } else {
+            let entries = zip(grammarsQueue, itemQueueTypes).map { QueuedGrammarEntry(grammar: $0.0, queueType: $0.1) }
+            let sorted = scheduler.sortAnkiStyle(
+                items: entries,
+                getDueTime: { self.learningDueTimes[$0.grammar.id] ?? 0 },
+                nowMillis: Int64.max
+            )
+            for item in sorted {
+                learningDueTimes.removeValue(forKey: item.grammar.id)
+            }
+            grammarsQueue = sorted.map(\.grammar)
+            itemQueueTypes = sorted.map(\.queueType)
+        }
+
+        let remaining = mode == .word ? wordsQueue.count : grammarsQueue.count
+        if remaining == 0 {
+            await finishSession()
+            return
+        }
+
+        currentIndex = 0
+        isFlipped = false
+        recalculateQueueCounts()
+        await prepareIntervalsForCurrentItem()
+        status = .learning(isFlipped: false)
+        resetDelayCountdown()
+        scheduleAutoRevealIfNeeded()
+    }
+
     private func finishSession() async {
         advanceTask?.cancel()
         advanceTask = nil
+        waitingTimerTask?.cancel()
+        waitingTimerTask = nil
+        waitingRemainingSeconds = 0
 
         self.queueCounts = QueueCountState(newCount: 0, learningCount: 0, reviewCount: 0, relearnCount: 0)
         self.completedCount = self.totalSessionCount
 
         let duration = max(Date().timeIntervalSince(sessionStartTime), 1.0)
-        let today = LearningLocalStorage.getLearningDay(resetHour: 4)
+        let today = activeLearningDay()
         let realStreak = (try? await learningStorage.calculateCurrentStreak(today: today)) ?? 1
 
         let finalStats = LearningSessionStats(
@@ -725,14 +1369,30 @@ public final class LearningSessionStore {
     }
 
     private func prepareIntervalsForCurrentItem() async {
-        let today = LearningLocalStorage.getLearningDay(resetHour: 4)
+        let today = activeLearningDay()
+        let preview = SrsIntervalPreview(srsCalculator: srsCalculator)
+
         if mode == .word, let word = currentWord {
             let state = (try? await learningStorage.getStudyState(wordId: word.id)) ?? WordStudyState.newCard(wordId: word.id)
-            let predicted = srsCalculator.predictNextIntervals(item: state, today: today, itemId: word.id)
+            let predicted = preview.calculate(
+                item: state,
+                itemId: word.id,
+                currentStep: learningSteps[word.id],
+                learningSteps: learningStepsConfig,
+                relearningSteps: relearningStepsConfig,
+                today: today
+            )
             self.ratingIntervals = predicted.isEmpty ? defaultIntervals : predicted
         } else if mode == .grammar, let grammar = currentGrammar {
             let state = (try? await learningStorage.getGrammarStudyState(grammarId: grammar.id)) ?? GrammarStudyState.newCard(grammarId: grammar.id)
-            let predicted = srsCalculator.predictNextIntervals(item: state, today: today, itemId: grammar.id)
+            let predicted = preview.calculate(
+                item: state,
+                itemId: grammar.id,
+                currentStep: learningSteps[grammar.id],
+                learningSteps: learningStepsConfig,
+                relearningSteps: relearningStepsConfig,
+                today: today
+            )
             self.ratingIntervals = predicted.isEmpty ? defaultIntervals : predicted
         }
     }
@@ -761,7 +1421,7 @@ public final class LearningSessionStore {
         #endif
     }
 
-    // MARK: - 卡片操作与菜单控制
+    // MARK: - 卡片操作与撤销控制
 
     /// 撤销上一次评分或卡片操作
     public func undo() {
@@ -772,6 +1432,8 @@ public final class LearningSessionStore {
         autoRevealTask = nil
         delayTimerTask?.cancel()
         delayTimerTask = nil
+        waitingTimerTask?.cancel()
+        waitingTimerTask = nil
 
         self.mode = snapshot.mode
         self.wordsQueue = snapshot.wordsQueue
@@ -786,9 +1448,12 @@ public final class LearningSessionStore {
         self.sessionNewCount = snapshot.sessionNewCount
         self.sessionReviewCount = snapshot.sessionReviewCount
         self.sessionRelearnCount = snapshot.sessionRelearnCount
+        self.learningSteps = snapshot.learningSteps
+        self.learningDueTimes = snapshot.learningDueTimes
         self.isFlipped = false
         self.isSessionFinished = false
         self.stats = nil
+        self.waitingRemainingSeconds = 0
         self.undoSnapshot = nil
 
         #if canImport(UIKit)
@@ -796,6 +1461,32 @@ public final class LearningSessionStore {
         #endif
 
         Task { @MainActor in
+            if let wordState = snapshot.previousWordState {
+                try? await learningStorage.saveStudyState(wordState)
+            }
+            if let grammarState = snapshot.previousGrammarState {
+                try? await learningStorage.saveGrammarStudyState(grammarState)
+            }
+            if snapshot.dailyLearnedIncrement > 0 || snapshot.dailyReviewedIncrement > 0 {
+                if snapshot.mode == .word {
+                    try? await learningStorage.recordDailyStudy(
+                        learnedWordsIncrement: -snapshot.dailyLearnedIncrement,
+                        reviewedWordsIncrement: -snapshot.dailyReviewedIncrement,
+                        learnedGrammarsIncrement: 0,
+                        reviewedGrammarsIncrement: 0,
+                        date: snapshot.dailyRecordDay
+                    )
+                } else {
+                    try? await learningStorage.recordDailyStudy(
+                        learnedWordsIncrement: 0,
+                        reviewedWordsIncrement: 0,
+                        learnedGrammarsIncrement: -snapshot.dailyLearnedIncrement,
+                        reviewedGrammarsIncrement: -snapshot.dailyReviewedIncrement,
+                        date: snapshot.dailyRecordDay
+                    )
+                }
+            }
+
             await prepareIntervalsForCurrentItem()
             self.status = .learning(isFlipped: false)
             self.resetDelayCountdown()
@@ -805,8 +1496,13 @@ public final class LearningSessionStore {
         showToast("已撤销上一次评分")
     }
 
-    /// 保存当前状态快照供撤销使用
-    public func saveUndoSnapshot() {
+    private func saveUndoSnapshot(
+        previousWordState: WordStudyState?,
+        previousGrammarState: GrammarStudyState?,
+        learnedDelta: Int,
+        reviewedDelta: Int,
+        day: Int
+    ) {
         self.undoSnapshot = LearningUndoSnapshot(
             mode: mode,
             wordsQueue: wordsQueue,
@@ -820,51 +1516,112 @@ public final class LearningSessionStore {
             maxCombo: maxCombo,
             sessionNewCount: sessionNewCount,
             sessionReviewCount: sessionReviewCount,
-            sessionRelearnCount: sessionRelearnCount
+            sessionRelearnCount: sessionRelearnCount,
+            learningSteps: learningSteps,
+            learningDueTimes: learningDueTimes,
+            previousWordState: previousWordState,
+            previousGrammarState: previousGrammarState,
+            dailyLearnedIncrement: learnedDelta,
+            dailyReviewedIncrement: reviewedDelta,
+            dailyRecordDay: day
         )
     }
 
-    /// 搁置当前卡片（今日不再出现，从当前会话队列剔除并推进至下一项）
+    /// 搁置当前卡片（持久化今日埋藏状态，今日不再出现，明日自动回归）
     public func buryCurrent() {
         guard case .learning = status else { return }
-        saveUndoSnapshot()
+        let today = activeLearningDay()
         let title = mode == .word ? (currentWord?.japanese ?? "") : (currentGrammar?.title ?? "")
+
         #if canImport(UIKit)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         #endif
         showToast("已暂缓: \(title) (今日不再出现)")
+
         Task { @MainActor [weak self] in
-            await self?.removeCurrentItemAndAdvance()
+            guard let self else { return }
+            if self.mode == .word, let word = self.currentWord {
+                let previous = try? await self.learningStorage.getStudyState(wordId: word.id)
+                var state = previous ?? WordStudyState.newCard(wordId: word.id)
+                state.buriedUntilDay = today
+                try? await self.learningStorage.saveStudyState(state)
+                self.learningSteps.removeValue(forKey: word.id)
+                self.learningDueTimes.removeValue(forKey: word.id)
+                self.saveUndoSnapshot(
+                    previousWordState: previous,
+                    previousGrammarState: nil,
+                    learnedDelta: 0,
+                    reviewedDelta: 0,
+                    day: today
+                )
+                self.totalSessionCount = max(self.completedCount, self.totalSessionCount - 1)
+                await self.removeCurrentWordAndSelectNext()
+            } else if self.mode == .grammar, let grammar = self.currentGrammar {
+                let previous = try? await self.learningStorage.getGrammarStudyState(grammarId: grammar.id)
+                var state = previous ?? GrammarStudyState.newCard(grammarId: grammar.id)
+                state.buriedUntilDay = today
+                try? await self.learningStorage.saveGrammarStudyState(state)
+                self.learningSteps.removeValue(forKey: grammar.id)
+                self.learningDueTimes.removeValue(forKey: grammar.id)
+                self.saveUndoSnapshot(
+                    previousWordState: nil,
+                    previousGrammarState: previous,
+                    learnedDelta: 0,
+                    reviewedDelta: 0,
+                    day: today
+                )
+                self.totalSessionCount = max(self.completedCount, self.totalSessionCount - 1)
+                await self.removeCurrentGrammarAndSelectNext()
+            }
         }
     }
 
     /// 暂停当前卡片（标记跳过 isSkipped = true 并原子持久化，从当前会话推进至下一项）
     public func suspendCurrent() {
         guard case .learning = status else { return }
-        saveUndoSnapshot()
+        let today = activeLearningDay()
         let title = mode == .word ? (currentWord?.japanese ?? "") : (currentGrammar?.title ?? "")
-        if mode == .word, let word = currentWord {
-            Task { [weak self] in
-                guard let self else { return }
-                var state = (try? await self.learningStorage.getStudyState(wordId: word.id)) ?? WordStudyState.newCard(wordId: word.id)
-                state.isSkipped = true
-                try? await self.learningStorage.saveStudyState(state)
-            }
-        } else if mode == .grammar, let grammar = currentGrammar {
-            Task { [weak self] in
-                guard let self else { return }
-                var state = (try? await self.learningStorage.getGrammarStudyState(grammarId: grammar.id)) ?? GrammarStudyState.newCard(grammarId: grammar.id)
-                state.isSkipped = true
-                try? await self.learningStorage.saveGrammarStudyState(state)
-            }
-        }
 
         #if canImport(UIKit)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         #endif
         showToast("已暂停: \(title)")
+
         Task { @MainActor [weak self] in
-            await self?.removeCurrentItemAndAdvance()
+            guard let self else { return }
+            if self.mode == .word, let word = self.currentWord {
+                let previous = try? await self.learningStorage.getStudyState(wordId: word.id)
+                var state = previous ?? WordStudyState.newCard(wordId: word.id)
+                state.isSkipped = true
+                try? await self.learningStorage.saveStudyState(state)
+                self.learningSteps.removeValue(forKey: word.id)
+                self.learningDueTimes.removeValue(forKey: word.id)
+                self.saveUndoSnapshot(
+                    previousWordState: previous,
+                    previousGrammarState: nil,
+                    learnedDelta: 0,
+                    reviewedDelta: 0,
+                    day: today
+                )
+                self.totalSessionCount = max(self.completedCount, self.totalSessionCount - 1)
+                await self.removeCurrentWordAndSelectNext()
+            } else if self.mode == .grammar, let grammar = self.currentGrammar {
+                let previous = try? await self.learningStorage.getGrammarStudyState(grammarId: grammar.id)
+                var state = previous ?? GrammarStudyState.newCard(grammarId: grammar.id)
+                state.isSkipped = true
+                try? await self.learningStorage.saveGrammarStudyState(state)
+                self.learningSteps.removeValue(forKey: grammar.id)
+                self.learningDueTimes.removeValue(forKey: grammar.id)
+                self.saveUndoSnapshot(
+                    previousWordState: nil,
+                    previousGrammarState: previous,
+                    learnedDelta: 0,
+                    reviewedDelta: 0,
+                    day: today
+                )
+                self.totalSessionCount = max(self.completedCount, self.totalSessionCount - 1)
+                await self.removeCurrentGrammarAndSelectNext()
+            }
         }
     }
 
@@ -874,44 +1631,6 @@ public final class LearningSessionStore {
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         #endif
         showToast("反馈成功，感谢您的反馈！")
-    }
-
-    /// 从当前学习队列中移除当前项并平滑推进至下一项
-    private func removeCurrentItemAndAdvance() async {
-        advanceTask?.cancel()
-        advanceTask = nil
-        autoRevealTask?.cancel()
-        autoRevealTask = nil
-        delayTimerTask?.cancel()
-        delayTimerTask = nil
-
-        let currentType: LearningQueueType = currentIndex < itemQueueTypes.count ? itemQueueTypes[currentIndex] : .new
-        decrementQueueCount(for: currentType)
-
-        if mode == .word {
-            guard currentIndex >= 0 && currentIndex < wordsQueue.count else { return }
-            wordsQueue.remove(at: currentIndex)
-        } else {
-            guard currentIndex >= 0 && currentIndex < grammarsQueue.count else { return }
-            grammarsQueue.remove(at: currentIndex)
-        }
-
-        if currentIndex < itemQueueTypes.count {
-            itemQueueTypes.remove(at: currentIndex)
-        }
-
-        totalSessionCount = max(completedCount, totalSessionCount - 1)
-
-        let remainingCount = mode == .word ? wordsQueue.count : grammarsQueue.count
-        if remainingCount == 0 || currentIndex >= remainingCount {
-            await finishSession()
-        } else {
-            isFlipped = false
-            await prepareIntervalsForCurrentItem()
-            status = .learning(isFlipped: false)
-            resetDelayCountdown()
-            scheduleAutoRevealIfNeeded()
-        }
     }
 
     /// 切换深浅色显示模式并持久化

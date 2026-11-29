@@ -19,98 +19,30 @@ public protocol AuthService: Sendable {
 
     /// 监听认证状态变更
     func observeAuthState(onChange: @escaping @Sendable (User?) -> Void) async
-}
 
-/// 模拟认证服务（供自动化测试与快速离线验证使用）
-public final class MockAuthService: AuthService, @unchecked Sendable {
-    private var simulatedUser: User?
-    private var authObservers: [@Sendable (User?) -> Void] = []
-    private let lock = NSLock()
+    // MARK: - 账户管理新增接口
 
-    public init(initialUser: User? = nil) {
-        self.simulatedUser = initialUser
-    }
+    /// 更新用户名/昵称
+    func updateUsername(newUsername: String) async throws -> User
 
-    public func currentSessionUser() async throws -> User? {
-        lock.lock()
-        defer { lock.unlock() }
-        return simulatedUser
-    }
+    /// 发起修改邮箱请求（向新邮箱发送验证 OTP）
+    func updateEmail(newEmail: String) async throws
 
-    public func login(email: String, password: String) async throws -> User {
-        guard !email.isEmpty, !password.isEmpty else {
-            throw NSError(domain: "AuthError", code: 400, userInfo: [NSLocalizedDescriptionKey: "邮箱和密码不能为空"])
-        }
-        let nickname = email.components(separatedBy: "@").first ?? "Nemo 用户"
-        let user = User(
-            id: UUID().uuidString,
-            username: nickname,
-            email: email,
-            sessionToken: "mock_session_token_\(UUID().uuidString)",
-            hasGoogleLinked: false,
-            isOnlyGoogleIdentity: false,
-            isNewUser: false
-        )
-        setSimulatedUser(user)
-        return user
-    }
+    /// 校验邮箱变更 OTP 验证码
+    func verifyEmailChangeOtp(email: String, token: String) async throws -> User
 
-    public func register(username: String, email: String, password: String) async throws -> User {
-        guard !email.isEmpty, !password.isEmpty else {
-            throw NSError(domain: "AuthError", code: 400, userInfo: [NSLocalizedDescriptionKey: "邮箱和密码不能为空"])
-        }
-        let displayName = username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? (email.components(separatedBy: "@").first ?? "Nemo 用户")
-            : username
-        let user = User(
-            id: UUID().uuidString,
-            username: displayName,
-            email: email,
-            sessionToken: "mock_session_token_\(UUID().uuidString)",
-            hasGoogleLinked: false,
-            isOnlyGoogleIdentity: false,
-            isNewUser: true
-        )
-        setSimulatedUser(user)
-        return user
-    }
+    /// 发送重置密码 OTP 验证码
+    func sendPasswordResetOtp(email: String) async throws
 
-    public func signInWithGoogle() async throws -> User {
-        let randomSuffix = UUID().uuidString.prefix(6)
-        let user = User(
-            id: "mock_user_\(UUID().uuidString)",
-            username: "测试用户",
-            email: "test_user_\(randomSuffix)@test.local",
-            avatarUrl: nil,
-            sessionToken: "session_\(UUID().uuidString)",
-            hasGoogleLinked: true,
-            isOnlyGoogleIdentity: true,
-            isNewUser: false
-        )
-        setSimulatedUser(user)
-        return user
-    }
+    /// 校验重置密码 OTP 验证码
+    func verifyPasswordResetOtp(email: String, token: String) async throws
 
-    public func logout() async throws {
-        setSimulatedUser(nil)
-    }
+    /// 完成密码重置并更新密码
+    func completePasswordReset(newPassword: String) async throws
 
-    public func observeAuthState(onChange: @escaping @Sendable (User?) -> Void) async {
-        lock.lock()
-        authObservers.append(onChange)
-        let current = simulatedUser
-        lock.unlock()
-        onChange(current)
-    }
+    /// 注销账户（物理级联删除）
+    func deleteAccount(credential: String, isOnlyGoogleIdentity: Bool) async throws
 
-    private func setSimulatedUser(_ user: User?) {
-        lock.lock()
-        self.simulatedUser = user
-        let observers = self.authObservers
-        lock.unlock()
-
-        for observer in observers {
-            observer(user)
-        }
-    }
+    /// 更新头像 URL 或预设头像协议路径
+    func updateAvatarUrl(avatarUrl: String) async throws -> User
 }

@@ -68,6 +68,9 @@ public struct LearningSessionView: View {
                     )
                 }
                 .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            } else if case .waiting = store.status {
+                waitingCooldownView
+                    .transition(.opacity)
             } else {
                 VStack(spacing: 0) {
                     if store.mode == .word, let word = store.currentWord {
@@ -124,7 +127,7 @@ public struct LearningSessionView: View {
 
                 // 底部常驻 SRS 评价操作栏
                 VStack(spacing: 8) {
-                    if hasActiveItem {
+                    if hasActiveItem, case .learning = store.status {
                         LearningSRSActionBar(
                             isFlipped: store.isAnswerShown,
                             ratingIntervals: store.ratingIntervals,
@@ -441,6 +444,63 @@ public struct LearningSessionView: View {
         } label: {
             Image(systemName: "ellipsis.circle")
         }
+    }
+
+    // MARK: - 冷却等待状态视图
+    private var waitingCooldownView: some View {
+        let minutes = store.waitingRemainingSeconds / 60
+        let seconds = store.waitingRemainingSeconds % 60
+        let formattedCountdown = String(format: "%02d:%02d", minutes, seconds)
+
+        return VStack(spacing: 20) {
+            Spacer()
+
+            ZStack {
+                Circle()
+                    .fill(Color.cyan.opacity(0.14))
+                    .frame(width: 84, height: 84)
+                Image(systemName: "hourglass.bottomhalf.filled")
+                    .font(.system(size: 36, weight: .semibold))
+                    .foregroundStyle(.cyan)
+            }
+
+            VStack(spacing: 8) {
+                Text("卡片冷却中")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
+
+                Text(formattedCountdown)
+                    .font(.system(size: 40, weight: .black, design: .rounded))
+                    .foregroundStyle(.cyan)
+                    .contentTransition(.numericText())
+
+                Text("剩余冷却超过提前复习容差窗口 (\(store.algorithmSettings.learnAheadLimitMinutes) 分钟)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            }
+
+            Button {
+                Task {
+                    await store.resumeFromWaiting()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "forward.fill")
+                    Text("立即提前学习")
+                        .fontWeight(.bold)
+                }
+                .padding(.horizontal, 24)
+                .frame(minHeight: 46)
+            }
+            .nemoPrimaryActionButtonStyle()
+            .nemoCapsuleButtonBorderShape()
+            .tint(.cyan)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

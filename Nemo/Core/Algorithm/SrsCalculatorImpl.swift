@@ -3,9 +3,13 @@ import Foundation
 /// 基于 FSRS 6 的业务级 SRS 计算器实现
 public final class SrsCalculatorImpl: SrsCalculatorProtocol, Sendable {
     public let fsrs: FsrsAlgorithm
+    private let retentionOverride: Double?
+    private let readRetentionFromDefaults: Bool
 
     public init(fsrs: FsrsAlgorithm = FsrsAlgorithm()) {
         self.fsrs = fsrs
+        self.retentionOverride = nil
+        self.readRetentionFromDefaults = false
     }
 
     public convenience init(
@@ -14,6 +18,42 @@ public final class SrsCalculatorImpl: SrsCalculatorProtocol, Sendable {
     ) {
         let algo = FsrsAlgorithm(parameters: parameters, desiredRetention: desiredRetention)
         self.init(fsrs: algo)
+    }
+
+    /// 绑定用户设置中动态变化的目标保留率（若传入显式保留率则优先使用显式值）
+    public init(
+        parameters: [Double] = FsrsAlgorithm.defaultParameters,
+        desiredRetention: Double? = nil,
+        readRetentionFromDefaults: Bool
+    ) {
+        let initialRetention = desiredRetention ?? 0.9
+        self.fsrs = FsrsAlgorithm(parameters: parameters, desiredRetention: initialRetention)
+        self.retentionOverride = desiredRetention
+        self.readRetentionFromDefaults = readRetentionFromDefaults
+    }
+
+    /// 获取当前生效的 FSRS 实例（动态同步用户配置的目标保留率）
+    private func activeFsrs() -> FsrsAlgorithm {
+        if let overrideVal = retentionOverride {
+            let clamped = min(max(overrideVal, 0.70), 0.99)
+            if abs(clamped - fsrs.desiredRetention) < 0.0001 {
+                return fsrs
+            }
+            return FsrsAlgorithm(parameters: fsrs.parameters, desiredRetention: clamped)
+        }
+        guard readRetentionFromDefaults else {
+            return fsrs
+        }
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: "settings_fsrs_target_retention") != nil else {
+            return fsrs
+        }
+        let configured = defaults.double(forKey: "settings_fsrs_target_retention")
+        let clamped = min(max(configured, 0.70), 0.99)
+        if abs(clamped - fsrs.desiredRetention) < 0.0001 {
+            return fsrs
+        }
+        return FsrsAlgorithm(parameters: fsrs.parameters, desiredRetention: clamped)
     }
 
     // MARK: - 评分映射
@@ -80,29 +120,30 @@ public final class SrsCalculatorImpl: SrsCalculatorProtocol, Sendable {
             elapsedDays = 0.0
         }
 
-        let newState = fsrs.step(currentState: currentState, rating: rating, elapsedDays: elapsedDays)
+        let engine = activeFsrs()
+        let newState = engine.step(currentState: currentState, rating: rating, elapsedDays: elapsedDays)
 
         let newInterval: Int
         let newRepetitionCount: Int
 
         if quality < 3 {
             newRepetitionCount = item.repetitionCount
-            newInterval = fsrs.nextIntervalDays(stability: newState.stability)
+            newInterval = engine.nextIntervalDays(stability: newState.stability)
         } else {
             newRepetitionCount = item.repetitionCount + 1
             let seed = buildFuzzSeed(itemId: itemId, today: today, repetitions: newRepetitionCount)
 
-            let stateHard = (rating == .hard) ? newState : fsrs.step(currentState: currentState, rating: .hard, elapsedDays: elapsedDays)
-            let stateGood = (rating == .good) ? newState : fsrs.step(currentState: currentState, rating: .good, elapsedDays: elapsedDays)
-            let stateEasy = (rating == .easy) ? newState : fsrs.step(currentState: currentState, rating: .easy, elapsedDays: elapsedDays)
+            let stateHard = (rating == .hard) ? newState : engine.step(currentState: currentState, rating: .hard, elapsedDays: elapsedDays)
+            let stateGood = (rating == .good) ? newState : engine.step(currentState: currentState, rating: .good, elapsedDays: elapsedDays)
+            let stateEasy = (rating == .easy) ? newState : engine.step(currentState: currentState, rating: .easy, elapsedDays: elapsedDays)
 
-            let rawHard = fsrs.nextIntervalDays(stability: stateHard.stability)
-            let rawGood = fsrs.nextIntervalDays(stability: stateGood.stability)
-            let rawEasy = fsrs.nextIntervalDays(stability: stateEasy.stability)
+            let rawHard = engine.nextIntervalDays(stability: stateHard.stability)
+            let rawGood = engine.nextIntervalDays(stability: stateGood.stability)
+            let rawEasy = engine.nextIntervalDays(stability: stateEasy.stability)
 
-            var fuzzedHard = fsrs.fuzzIntervalDays(baseInterval: rawHard, seed: seed)
-            let fuzzedGood = fsrs.fuzzIntervalDays(baseInterval: rawGood, seed: seed)
-            var fuzzedEasy = fsrs.fuzzIntervalDays(baseInterval: rawEasy, seed: seed)
+            var fuzzedHard = engine.fuzzIntervalDays(baseInterval: rawHard, seed: seed)
+            let fuzzedGood = engine.fuzzIntervalDays(baseInterval: rawGood, seed: seed)
+            var fuzzedEasy = engine.fuzzIntervalDays(baseInterval: rawEasy, seed: seed)
 
             if fuzzedHard > fuzzedGood {
                 fuzzedHard = fuzzedGood
@@ -207,13 +248,15 @@ public final class SrsCalculatorImpl: SrsCalculatorProtocol, Sendable {
             elapsedDays = 0.0
         }
 
+        let engine = activeFsrs()
+
         // Again 分支
         let againStr: String
         if item.repetitionCount == 0 {
             againStr = "< 1m"
         } else {
-            let stateAgain = fsrs.step(currentState: currentState, rating: .again, elapsedDays: elapsedDays)
-            let intAgain = fsrs.nextIntervalDays(stability: stateAgain.stability)
+            let stateAgain = engine.step(currentState: currentState, rating: .again, elapsedDays: elapsedDays)
+            let intAgain = engine.nextIntervalDays(stability: stateAgain.stability)
             againStr = SrsTimeFormatter.formatInterval(days: intAgain)
         }
 
@@ -221,17 +264,17 @@ public final class SrsCalculatorImpl: SrsCalculatorProtocol, Sendable {
         let simulatedReps = item.repetitionCount + 1
         let seed = buildFuzzSeed(itemId: itemId, today: today, repetitions: simulatedReps)
 
-        let stateHard = fsrs.step(currentState: currentState, rating: .hard, elapsedDays: elapsedDays)
-        let stateGood = fsrs.step(currentState: currentState, rating: .good, elapsedDays: elapsedDays)
-        let stateEasy = fsrs.step(currentState: currentState, rating: .easy, elapsedDays: elapsedDays)
+        let stateHard = engine.step(currentState: currentState, rating: .hard, elapsedDays: elapsedDays)
+        let stateGood = engine.step(currentState: currentState, rating: .good, elapsedDays: elapsedDays)
+        let stateEasy = engine.step(currentState: currentState, rating: .easy, elapsedDays: elapsedDays)
 
-        let rawHard = fsrs.nextIntervalDays(stability: stateHard.stability)
-        let rawGood = fsrs.nextIntervalDays(stability: stateGood.stability)
-        let rawEasy = fsrs.nextIntervalDays(stability: stateEasy.stability)
+        let rawHard = engine.nextIntervalDays(stability: stateHard.stability)
+        let rawGood = engine.nextIntervalDays(stability: stateGood.stability)
+        let rawEasy = engine.nextIntervalDays(stability: stateEasy.stability)
 
-        var fuzzedHard = fsrs.fuzzIntervalDays(baseInterval: rawHard, seed: seed)
-        let fuzzedGood = fsrs.fuzzIntervalDays(baseInterval: rawGood, seed: seed)
-        var fuzzedEasy = fsrs.fuzzIntervalDays(baseInterval: rawEasy, seed: seed)
+        var fuzzedHard = engine.fuzzIntervalDays(baseInterval: rawHard, seed: seed)
+        let fuzzedGood = engine.fuzzIntervalDays(baseInterval: rawGood, seed: seed)
+        var fuzzedEasy = engine.fuzzIntervalDays(baseInterval: rawEasy, seed: seed)
 
         if fuzzedHard > fuzzedGood {
             fuzzedHard = fuzzedGood
@@ -249,14 +292,14 @@ public final class SrsCalculatorImpl: SrsCalculatorProtocol, Sendable {
     }
 
     public func forgettingCurve(elapsedDays: Double, stability: Double) -> Double {
-        fsrs.forgettingCurve(elapsedDays: elapsedDays, stability: stability)
+        activeFsrs().forgettingCurve(elapsedDays: elapsedDays, stability: stability)
     }
 
     public func nextInterval(stability: Double, retention: Double? = nil) -> Double {
-        fsrs.nextInterval(stability: stability, retention: retention)
+        activeFsrs().nextInterval(stability: stability, retention: retention)
     }
 
     public func nextIntervalDays(stability: Double) -> Int {
-        fsrs.nextIntervalDays(stability: stability)
+        activeFsrs().nextIntervalDays(stability: stability)
     }
 }

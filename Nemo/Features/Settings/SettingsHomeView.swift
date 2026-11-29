@@ -29,6 +29,7 @@ public struct SettingsHomeView: View {
     @AppStorage("settings_daily_grammar_goal") private var dailyGrammarGoal: Int = 10
     @AppStorage("settings_learning_day_reset_hour") private var learningDayResetHour: Int = 4
     @AppStorage("settings_random_extract_new_content") private var isRandomNewContentEnabled: Bool = false
+    @AppStorage(MemoryAlgorithmConfig.Keys.targetRetention) private var targetRetention: Double = 0.90
 
     private let wordGoalOptions: [Int] = [5, 10, 20, 30, 50]
     private let grammarGoalOptions: [Int] = [5, 10, 15, 20, 25]
@@ -58,51 +59,61 @@ public struct SettingsHomeView: View {
         List {
             // MARK: - 账户与同步
             Section {
-                Button {
-                    if !authStore.isLoggedIn {
-                        isLoginSheetPresented = true
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        if let avatarUrlString = authStore.currentUser?.avatarUrl,
-                           let url = URL(string: avatarUrlString) {
-                            AsyncImage(url: url) { phase in
-                                switch phase {
-                                case .success(let image):
-                                    image
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 36, height: 36)
-                                        .clipShape(Circle())
-                                default:
-                                    Image(systemName: "person.crop.circle.fill")
-                                        .font(.system(size: 36))
-                                        .foregroundStyle(.blue)
+                if authStore.isLoggedIn {
+                    NavigationLink {
+                        AccountManagementView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            NemoAvatarView(avatarUrl: authStore.currentUser?.avatarUrl, size: 40)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(authStore.currentUser?.username ?? "Nemo 用户")
+                                        .font(.headline)
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(1)
+
+                                    if authStore.currentUser?.hasGoogleLinked == true {
+                                        Image(systemName: "checkmark.seal.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.blue)
+                                    }
                                 }
+
+                                Text(authStore.currentUser?.email ?? "账号同步已开启")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                                    .lineLimit(1)
                             }
-                        } else {
-                            Image(systemName: "person.crop.circle.fill")
-                                .font(.system(size: 36))
-                                .foregroundStyle(.blue)
+
+                            Spacer()
                         }
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(authStore.isLoggedIn ? (authStore.currentUser?.username ?? "Nemo 用户") : "未登录")
-                                .font(.headline)
-                                .foregroundStyle(Color.primary)
-                            Text(authStore.isLoggedIn ? (authStore.currentUser?.email ?? "账号同步已开启") : "点击登录以同步学习数据")
-                                .font(.caption)
-                                .foregroundStyle(Color.secondary)
-                        }
-
-                        Spacer()
-
-                        Image(systemName: "chevron.right")
-                            .font(.caption.bold())
-                            .foregroundStyle(Color.secondary.opacity(0.6))
                     }
+                } else {
+                    Button {
+                        isLoginSheetPresented = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            NemoAvatarView(avatarUrl: nil, size: 40)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("未登录")
+                                    .font(.headline)
+                                    .foregroundStyle(Color.primary)
+                                Text("点击登录以同步学习数据")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                            }
+
+                            Spacer()
+
+                            Image(systemName: "chevron.right")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.secondary.opacity(0.6))
+                        }
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 Button {
                     // 接入云端备份动作
@@ -213,8 +224,8 @@ public struct SettingsHomeView: View {
                 }
 
                 // 5. 记忆算法配置
-                Button {
-                    // TODO: 接入记忆算法配置页
+                NavigationLink {
+                    MemoryAlgorithmSettingsView()
                 } label: {
                     HStack(spacing: 12) {
                         settingIcon(systemName: "brain.head.profile", color: .purple)
@@ -225,12 +236,11 @@ public struct SettingsHomeView: View {
 
                         Spacer()
 
-                        Image(systemName: "chevron.right")
-                            .font(.caption.bold())
-                            .foregroundStyle(.tertiary)
+                        Text("保留率 \(Int((targetRetention * 100).rounded()))%")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .buttonStyle(.plain)
 
                 // 6. AI 工坊配置
                 Button {
@@ -357,11 +367,11 @@ public struct SettingsHomeView: View {
             Button("取消", role: .cancel) {}
             Button("退出", role: .destructive) {
                 Task {
-                    await authStore.logout()
+                    await authStore.logoutWithNuclearClear()
                 }
             }
         } message: {
-            Text("确定要退出当前登录账号吗？本地离线缓存将受到保护。")
+            Text("确定要退出当前登录账号吗？本地单用户会话将被安全抹除。")
         }
     }
 }

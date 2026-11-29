@@ -225,6 +225,344 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
         onChange(cachedUser)
     }
 
+    // MARK: - 账户管理接口实现
+
+    public func updateUsername(newUsername: String) async throws -> User {
+        guard let savedSession = await localStorage.loadSession() else {
+            throw NSError(domain: "SupabaseAuthError", code: 401, userInfo: [NSLocalizedDescriptionKey: "用户未登录"])
+        }
+        guard let url = URL(string: "\(baseUrl)/user") else {
+            throw URLError(.badURL)
+        }
+
+        let bodyPayload: [String: Any] = [
+            "data": ["nickname": newUsername]
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(savedSession.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if httpResponse.statusCode != 200 {
+            let errorMsg = parseErrorMessage(from: data) ?? "更新用户名失败"
+            throw NSError(domain: "SupabaseAuthError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+        }
+
+        let updatedUser = parseUser(from: data, fallbackNickname: newUsername)
+        try? await localStorage.updateCurrentUser(updatedUser)
+        await notifyAuthStateChanged(updatedUser)
+        return updatedUser
+    }
+
+    public func updateEmail(newEmail: String) async throws {
+        guard let savedSession = await localStorage.loadSession() else {
+            throw NSError(domain: "SupabaseAuthError", code: 401, userInfo: [NSLocalizedDescriptionKey: "用户未登录"])
+        }
+        guard let url = URL(string: "\(baseUrl)/user") else {
+            throw URLError(.badURL)
+        }
+
+        let bodyPayload: [String: Any] = [
+            "email": newEmail
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(savedSession.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if httpResponse.statusCode != 200 {
+            let errorMsg = parseErrorMessage(from: data) ?? "更新邮箱失败，请稍后重试"
+            throw NSError(domain: "SupabaseAuthError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+        }
+    }
+
+    public func verifyEmailChangeOtp(email: String, token: String) async throws -> User {
+        guard let url = URL(string: "\(baseUrl)/verify") else {
+            throw URLError(.badURL)
+        }
+
+        let bodyPayload: [String: Any] = [
+            "type": "email_change",
+            "email": email,
+            "token": token
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let savedSession = await localStorage.loadSession() {
+            request.setValue("Bearer \(savedSession.accessToken)", forHTTPHeaderField: "Authorization")
+        }
+        request.timeoutInterval = 20
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if httpResponse.statusCode != 200 {
+            let errorMsg = parseErrorMessage(from: data) ?? "验证码错误或已失效"
+            throw NSError(domain: "SupabaseAuthError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+        }
+
+        if let authResponse = try? parseTokenResponse(data: data) {
+            let authSession = AuthSession(
+                accessToken: authResponse.accessToken,
+                refreshToken: authResponse.refreshToken,
+                tokenType: authResponse.tokenType,
+                expiresIn: authResponse.expiresIn,
+                expiresAt: Date().addingTimeInterval(TimeInterval(authResponse.expiresIn)),
+                user: authResponse.user
+            )
+            try await localStorage.saveSession(authSession)
+            await notifyAuthStateChanged(authSession.user)
+            return authSession.user
+        }
+
+        let updatedUser = parseUser(from: data)
+        try? await localStorage.updateCurrentUser(updatedUser)
+        await notifyAuthStateChanged(updatedUser)
+        return updatedUser
+    }
+
+    public func sendPasswordResetOtp(email: String) async throws {
+        guard let url = URL(string: "\(baseUrl)/otp") else {
+            throw URLError(.badURL)
+        }
+
+        let bodyPayload: [String: Any] = [
+            "email": email
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if httpResponse.statusCode != 200 {
+            let errorMsg = parseErrorMessage(from: data) ?? "发送重置密码验证码失败"
+            throw NSError(domain: "SupabaseAuthError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+        }
+    }
+
+    public func verifyPasswordResetOtp(email: String, token: String) async throws {
+        guard let url = URL(string: "\(baseUrl)/verify") else {
+            throw URLError(.badURL)
+        }
+
+        let bodyPayload: [String: Any] = [
+            "type": "email",
+            "email": email,
+            "token": token
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
+
+        var (data, response) = try await session.data(for: request)
+        var httpResponse = response as? HTTPURLResponse
+
+        if httpResponse?.statusCode != 200 {
+            let recoveryPayload: [String: Any] = [
+                "type": "recovery",
+                "email": email,
+                "token": token
+            ]
+            var recoveryReq = URLRequest(url: url)
+            recoveryReq.httpMethod = "POST"
+            recoveryReq.setValue(apiKey, forHTTPHeaderField: "apikey")
+            recoveryReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            recoveryReq.timeoutInterval = 20
+            recoveryReq.httpBody = try JSONSerialization.data(withJSONObject: recoveryPayload)
+
+            let (recData, recResp) = try await session.data(for: recoveryReq)
+            data = recData
+            httpResponse = recResp as? HTTPURLResponse
+        }
+
+        guard let validResponse = httpResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if validResponse.statusCode != 200 {
+            let errorMsg = parseErrorMessage(from: data) ?? "验证码不正确或已过期"
+            throw NSError(domain: "SupabaseAuthError", code: validResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+        }
+
+        if let authResponse = try? parseTokenResponse(data: data) {
+            let authSession = AuthSession(
+                accessToken: authResponse.accessToken,
+                refreshToken: authResponse.refreshToken,
+                tokenType: authResponse.tokenType,
+                expiresIn: authResponse.expiresIn,
+                expiresAt: Date().addingTimeInterval(TimeInterval(authResponse.expiresIn)),
+                user: authResponse.user
+            )
+            try await localStorage.saveSession(authSession)
+            await notifyAuthStateChanged(authSession.user)
+        }
+    }
+
+    public func completePasswordReset(newPassword: String) async throws {
+        guard let savedSession = await localStorage.loadSession() else {
+            throw NSError(domain: "SupabaseAuthError", code: 401, userInfo: [NSLocalizedDescriptionKey: "用户未登录或验证状态已过期"])
+        }
+        guard let url = URL(string: "\(baseUrl)/user") else {
+            throw URLError(.badURL)
+        }
+
+        let bodyPayload: [String: Any] = [
+            "password": newPassword
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(savedSession.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if httpResponse.statusCode != 200 {
+            let errorMsg = parseErrorMessage(from: data) ?? "设置新密码失败，请重试"
+            throw NSError(domain: "SupabaseAuthError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+        }
+
+        if let authResponse = try? parseTokenResponse(data: data) {
+            let authSession = AuthSession(
+                accessToken: authResponse.accessToken,
+                refreshToken: authResponse.refreshToken,
+                tokenType: authResponse.tokenType,
+                expiresIn: authResponse.expiresIn,
+                expiresAt: Date().addingTimeInterval(TimeInterval(authResponse.expiresIn)),
+                user: authResponse.user
+            )
+            try await localStorage.saveSession(authSession)
+            await notifyAuthStateChanged(authSession.user)
+        }
+    }
+
+    public func deleteAccount(credential: String, isOnlyGoogleIdentity: Bool) async throws {
+        guard let savedSession = await localStorage.loadSession() else {
+            throw NSError(domain: "SupabaseAuthError", code: 401, userInfo: [NSLocalizedDescriptionKey: "用户未登录"])
+        }
+        let currentUser = savedSession.user
+
+        if isOnlyGoogleIdentity {
+            let trimmed = credential.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let email = currentUser.email, !email.isEmpty else {
+                throw NSError(domain: "SupabaseAuthError", code: 400, userInfo: [NSLocalizedDescriptionKey: "当前账户无有效邮箱"])
+            }
+            guard trimmed.lowercased() == email.lowercased() else {
+                throw NSError(domain: "SupabaseAuthError", code: 400, userInfo: [NSLocalizedDescriptionKey: "输入邮箱与当前账号不一致"])
+            }
+        } else {
+            guard let email = currentUser.email, !email.isEmpty else {
+                throw NSError(domain: "SupabaseAuthError", code: 400, userInfo: [NSLocalizedDescriptionKey: "当前账户无有效邮箱"])
+            }
+            guard !credential.isEmpty else {
+                throw NSError(domain: "SupabaseAuthError", code: 400, userInfo: [NSLocalizedDescriptionKey: "请输入当前密码"])
+            }
+            _ = try await self.login(email: email, password: credential)
+        }
+
+        let functionUrlString = baseUrl.replacingOccurrences(of: "/auth/v1", with: "/functions/v1") + "/delete-user"
+        guard let functionUrl = URL(string: functionUrlString) else {
+            throw URLError(.badURL)
+        }
+
+        var request = URLRequest(url: functionUrl)
+        request.httpMethod = "POST"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(savedSession.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 25
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if httpResponse.statusCode != 200 && httpResponse.statusCode != 204 {
+            let errorMsg = parseErrorMessage(from: data) ?? "服务器删除账号失败，请稍后重试"
+            throw NSError(domain: "SupabaseFunctionError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+        }
+
+        try await logout()
+    }
+
+    public func updateAvatarUrl(avatarUrl: String) async throws -> User {
+        guard let savedSession = await localStorage.loadSession() else {
+            throw NSError(domain: "SupabaseAuthError", code: 401, userInfo: [NSLocalizedDescriptionKey: "用户未登录"])
+        }
+        guard let url = URL(string: "\(baseUrl)/user") else {
+            throw URLError(.badURL)
+        }
+
+        let bodyPayload: [String: Any] = [
+            "data": ["avatar": avatarUrl]
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(savedSession.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if httpResponse.statusCode != 200 {
+            let errorMsg = parseErrorMessage(from: data) ?? "更新头像失败"
+            throw NSError(domain: "SupabaseAuthError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+        }
+
+        let updatedUser = parseUser(from: data)
+        try? await localStorage.updateCurrentUser(updatedUser)
+        await notifyAuthStateChanged(updatedUser)
+        return updatedUser
+    }
+
     // MARK: - 凭证刷新与 In-Flight 去重
 
     public func refreshToken(_ refreshToken: String) async throws -> AuthSession {

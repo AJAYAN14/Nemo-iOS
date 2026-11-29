@@ -6,6 +6,7 @@ public struct LearningSRSActionBar: View {
     public let ratingIntervals: [SRSRatingQuality: String]
     public let delayRemainingSeconds: Int
     public let onShowAnswer: () -> Void
+    public let onShowAnswerBlocked: (() -> Void)?
     public let onRating: (SRSRatingQuality) -> Void
 
     public init(
@@ -13,22 +14,26 @@ public struct LearningSRSActionBar: View {
         ratingIntervals: [SRSRatingQuality: String],
         delayRemainingSeconds: Int = 0,
         onShowAnswer: @escaping () -> Void,
+        onShowAnswerBlocked: (() -> Void)? = nil,
         onRating: @escaping (SRSRatingQuality) -> Void
     ) {
         self.isFlipped = isFlipped
         self.ratingIntervals = ratingIntervals
         self.delayRemainingSeconds = delayRemainingSeconds
         self.onShowAnswer = onShowAnswer
+        self.onShowAnswerBlocked = onShowAnswerBlocked
         self.onRating = onRating
     }
 
     public var body: some View {
         ZStack {
             if !isFlipped {
-                // 1. 未翻面：全宽“显示答案”大胶囊按钮 (支持等待倒计时)
+                // 1. 未翻面：全宽“显示答案”大胶囊按钮 (支持等待倒计时拦截提示)
                 Button {
                     if delayRemainingSeconds == 0 {
                         onShowAnswer()
+                    } else {
+                        onShowAnswerBlocked?()
                     }
                 } label: {
                     HStack(spacing: 8) {
@@ -43,7 +48,6 @@ public struct LearningSRSActionBar: View {
                 .nemoPrimaryActionButtonStyle()
                 .nemoCapsuleButtonBorderShape()
                 .tint(delayRemainingSeconds > 0 ? Color.secondary : Color.accentColor)
-                .disabled(delayRemainingSeconds > 0)
                 .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else {
                 // 2. 翻面：4 档评分按钮网格

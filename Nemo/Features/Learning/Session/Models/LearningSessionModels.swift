@@ -115,15 +115,39 @@ public enum LearningSessionStatus: Equatable, Sendable {
     case completed(stats: LearningSessionStats)
 }
 
+/// 加餐学习模式
+public enum BonusStudyMode: String, CaseIterable, Identifiable, Sendable {
+    /// 消化积压到期复习
+    case reviewBacklog
+    /// 追加学习新内容
+    case newItems
+
+    public var id: String { rawValue }
+}
+
+/// 结算界面业务场景分支
+public enum LearningFinishScenario: Equatable, Sendable {
+    /// 今日全部常规任务（新学与复习）均已达成
+    case allCompleted
+    /// 今日新学目标达成，但仍有到期复习待完成
+    case newGoalMetReviewPending(remainingReviewCount: Int)
+    /// 单组微会话完成，今日目标尚有剩余
+    case microSessionCompleted(remainingGoalCount: Int)
+    /// 当前无可用学习或复习任务
+    case empty
+}
+
 /// 学习会话结算战报数据模型
 public struct LearningSessionStats: Equatable, Sendable {
-    /// 本次会话完成的总词数
+    /// 本次/当日累计完成总词数
     public let totalLearnedCount: Int
     /// 其中新词掌握数量
     public let newCount: Int
-    /// 其中顺畅巩固复习数量
+    /// 其中总复习数量（包含顺利复习与触发重学的卡片）
     public let reviewCount: Int
-    /// 其中反复攻克重学数量
+    /// 其中顺畅巩固复习数量（互斥统计：reviewCount - relearnCount）
+    public let smoothReviewCount: Int
+    /// 其中反复攻克重学数量（按卡片去重）
     public let relearnCount: Int
     /// 最高连击答对次数
     public let maxCombo: Int
@@ -131,6 +155,18 @@ public struct LearningSessionStats: Equatable, Sendable {
     public let durationSeconds: TimeInterval
     /// 连续打卡天数
     public let dailyStreak: Int
+    /// 今日待复习量
+    public let todayDueReviewCount: Int
+    /// 明日自然到期预估数量
+    public let tomorrowReviewForecastCount: Int
+    /// 每日新学目标
+    public let dailyGoal: Int
+    /// 今日已完成新学数量
+    public let completedToday: Int
+    /// 结算展示场景
+    public let finishScenario: LearningFinishScenario
+    /// 是否为加餐模式会话
+    public let isBonusSession: Bool
 
     public init(
         totalLearnedCount: Int,
@@ -139,15 +175,29 @@ public struct LearningSessionStats: Equatable, Sendable {
         relearnCount: Int,
         maxCombo: Int,
         durationSeconds: TimeInterval,
-        dailyStreak: Int
+        dailyStreak: Int,
+        smoothReviewCount: Int? = nil,
+        todayDueReviewCount: Int = 0,
+        tomorrowReviewForecastCount: Int = 0,
+        dailyGoal: Int = 20,
+        completedToday: Int = 0,
+        finishScenario: LearningFinishScenario = .allCompleted,
+        isBonusSession: Bool = false
     ) {
         self.totalLearnedCount = totalLearnedCount
         self.newCount = newCount
         self.reviewCount = reviewCount
         self.relearnCount = relearnCount
+        self.smoothReviewCount = smoothReviewCount ?? max(reviewCount - relearnCount, 0)
         self.maxCombo = maxCombo
         self.durationSeconds = durationSeconds
         self.dailyStreak = dailyStreak
+        self.todayDueReviewCount = todayDueReviewCount
+        self.tomorrowReviewForecastCount = tomorrowReviewForecastCount
+        self.dailyGoal = dailyGoal
+        self.completedToday = completedToday
+        self.finishScenario = finishScenario
+        self.isBonusSession = isBonusSession
     }
 
     /// 格式化专注用时文本（分:秒）

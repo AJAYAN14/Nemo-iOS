@@ -45,14 +45,19 @@ struct NemoApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                // 1. 核心导航守卫：仅当会话解析完成且已登录，才挂载主界面
-                if authStore.shouldShowMainInterface {
-                    ContentView()
-                        .transition(.opacity)
-                } else if authStore.shouldShowAuthentication {
-                    // 未登录/未注册状态：全屏展示登录流程，严禁挂载主界面与底栏
-                    LoginScreenView()
-                        .transition(.opacity)
+                Color.nemoGroupedBackground
+                    .ignoresSafeArea()
+
+                // 1. 核心导航守卫：仅当开屏转场就绪且会话解析完成，才挂载主界面或登录页，避免启动动画期抢占主线程与 GPU
+                if !isCoverActive {
+                    if authStore.shouldShowMainInterface {
+                        ContentView()
+                            .transition(.opacity)
+                    } else if authStore.shouldShowAuthentication {
+                        // 未登录/未注册状态：全屏展示登录流程，严禁挂载主界面与底栏
+                        LoginScreenView()
+                            .transition(.opacity)
+                    }
                 }
 
                 // 2. 启动开屏保护罩：在动效未完成或会话未解析时保持全屏遮挡
@@ -68,15 +73,22 @@ struct NemoApp: App {
             }
             .environment(authStore)
             .task {
-                // 启动生命周期并发任务：会话解析 + 词库同步 + 权限/网络探针
+                // 优先解析本地会话；词库同步与权限探针错峰启动，避开开屏首帧渲染峰值
                 async let sessionResolution: () = authStore.resolveSession()
-                async let startupDataSync: () = AppStartupManager.shared.performStartupSync()
-                async let permissions: () = SystemPermissionCoordinator.shared.requestStartupPermissionsAndProbeNetwork()
-                _ = await (sessionResolution, startupDataSync, permissions)
+                async let deferredStartup: () = runDeferredStartupTasks()
+                _ = await (sessionResolution, deferredStartup)
             }
             .preferredColorScheme(currentColorScheme)
             .animation(.easeInOut(duration: 0.35), value: currentColorScheme)
         }
+    }
+
+    @MainActor
+    private func runDeferredStartupTasks() async {
+        try? await Task.sleep(for: .milliseconds(450))
+        guard !Task.isCancelled else { return }
+        AppStartupManager.shared.performStartupSync()
+        SystemPermissionCoordinator.shared.requestStartupPermissionsAndProbeNetwork()
     }
 
     /// 校验当前本地系统时间是否处于用户设定的深色时间窗口内

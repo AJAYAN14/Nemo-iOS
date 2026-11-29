@@ -13,6 +13,7 @@ public struct LearningSessionView: View {
     @State private var showReportErrorSheet: Bool = false
     @State private var showLearningOverviewSheet: Bool = false
     @State private var showTypingPracticeSheet: Bool = false
+    @State private var showSharePosterSheet: Bool = false
     private let mode: LearningHomeStore.LearningMode
     private let dailyGoal: Int
 
@@ -54,6 +55,7 @@ public struct LearningSessionView: View {
 
                     LearningFinishedView(
                         stats: stats,
+                        isWordMode: mode == .word,
                         onFinish: {
                             dismiss()
                         },
@@ -61,6 +63,16 @@ public struct LearningSessionView: View {
                             Task {
                                 await store.loadRealSessionData(
                                     dailyGoal: dailyGoal,
+                                    mode: mode == .word ? .word : .grammar,
+                                    forceNewSession: true
+                                )
+                            }
+                        },
+                        onStartBonus: { bonusCount, bonusMode in
+                            Task {
+                                await store.startBonusSession(
+                                    count: bonusCount,
+                                    bonusMode: bonusMode,
                                     mode: mode == .word ? .word : .grammar
                                 )
                             }
@@ -134,6 +146,9 @@ public struct LearningSessionView: View {
                             delayRemainingSeconds: store.delayRemainingSeconds,
                             onShowAnswer: {
                                 store.revealAnswer()
+                            },
+                            onShowAnswerBlocked: {
+                                store.handleShowAnswerBlocked()
                             },
                             onRating: { quality in
                                 store.submitRating(quality)
@@ -222,16 +237,28 @@ public struct LearningSessionView: View {
                 }
             } else {
                 ToolbarItem(placement: .topBarTrailing) {
-                    ShareLink(
-                        item: "我在 Nemo 已经连续打卡 \(store.stats?.dailyStreak ?? 1) 天！今日达成 \(store.completedCount) 项日语卡片！"
-                    ) {
+                    Button {
+                        showSharePosterSheet = true
+                    } label: {
                         Image(systemName: "square.and.arrow.up")
                     }
+                    .accessibilityLabel("分享学习成就")
                 }
             }
         }
         .background {
             NemoTabBarFollowsThePush()
+        }
+        .sheet(isPresented: $showSharePosterSheet) {
+            if let stats = store.stats {
+                DailyAchievementShareSheet(
+                    totalCount: stats.totalLearnedCount,
+                    maxCombo: stats.maxCombo,
+                    durationSeconds: stats.durationSeconds,
+                    dailyStreak: stats.dailyStreak,
+                    isWordMode: mode == .word
+                )
+            }
         }
         .sheet(isPresented: $store.showRatingGuide) {
             RatingGuideSheet()
@@ -256,7 +283,7 @@ public struct LearningSessionView: View {
             }
         }
         .task {
-            if store.wordsQueue.isEmpty && store.grammarsQueue.isEmpty {
+            if store.wordsQueue.isEmpty && store.grammarsQueue.isEmpty && !store.isSessionFinished {
                 await store.loadRealSessionData(
                     dailyGoal: dailyGoal,
                     mode: mode == .word ? .word : .grammar
@@ -448,59 +475,188 @@ public struct LearningSessionView: View {
 
     // MARK: - 冷却等待状态视图
     private var waitingCooldownView: some View {
-        let minutes = store.waitingRemainingSeconds / 60
-        let seconds = store.waitingRemainingSeconds % 60
-        let formattedCountdown = String(format: "%02d:%02d", minutes, seconds)
+        let totalSeconds = max(store.waitingRemainingSeconds, 0)
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
+        let seconds = totalSeconds % 60
+        let formattedCountdown = hours > 0
+            ? String(format: "%02d:%02d:%02d", hours, minutes, seconds)
+            : String(format: "%02d:%02d", minutes, seconds)
+        let unitLabel = mode == .word ? "词" : "项"
+        let coolingCount = store.waitingPendingQueueCount
 
-        return VStack(spacing: 20) {
-            Spacer()
+        return ZStack {
+            LinearGradient(
+                colors: [
+                    Color.blue.opacity(0.08),
+                    Color.cyan.opacity(0.06),
+                    Color.indigo.opacity(0.04),
+                    Color.nemoGroupedBackground
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
 
-            ZStack {
-                Circle()
-                    .fill(Color.cyan.opacity(0.14))
-                    .frame(width: 84, height: 84)
-                Image(systemName: "hourglass.bottomhalf.filled")
-                    .font(.system(size: 36, weight: .semibold))
-                    .foregroundStyle(.cyan)
-            }
+            VStack(spacing: 20) {
+                Spacer(minLength: 12)
 
-            VStack(spacing: 8) {
-                Text("卡片冷却中")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(.primary)
+                // 中央冷却倒计时圆环
+                VStack(spacing: 6) {
+                    Text("复习冷却中")
+                        .font(.caption.weight(.semibold))
+                        .tracking(1.5)
+                        .foregroundStyle(.secondary)
 
-                Text(formattedCountdown)
-                    .font(.system(size: 40, weight: .black, design: .rounded))
-                    .foregroundStyle(.cyan)
-                    .contentTransition(.numericText())
-
-                Text("剩余冷却超过提前复习容差窗口 (\(store.algorithmSettings.learnAheadLimitMinutes) 分钟)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-            }
-
-            Button {
-                Task {
-                    await store.resumeFromWaiting()
+                    Text(formattedCountdown)
+                        .font(.system(size: hours > 0 ? 34 : 48, weight: .heavy, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .contentTransition(.numericText())
+                        .monospacedDigit()
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "forward.fill")
-                    Text("立即提前学习")
-                        .fontWeight(.bold)
+                .frame(width: 210, height: 210)
+                .background {
+                    if #available(iOS 26.0, *) {
+                        Circle()
+                            .fill(Color.cyan.opacity(0.08))
+                            .glassEffect(.regular, in: Circle())
+                    } else {
+                        Circle()
+                            .fill(.ultraThinMaterial)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.cyan.opacity(0.28), lineWidth: 1)
+                            )
+                    }
                 }
-                .padding(.horizontal, 24)
-                .frame(minHeight: 46)
-            }
-            .nemoPrimaryActionButtonStyle()
-            .nemoCapsuleButtonBorderShape()
-            .tint(.cyan)
+                .shadow(color: Color.cyan.opacity(0.14), radius: 20, y: 8)
 
-            Spacer()
+                VStack(spacing: 8) {
+                    Text("暂无已到期的卡片")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.primary)
+
+                    Text("当前项已进入短时记忆巩固阶梯。依据记忆曲线规律，稍候再次复习可达到最佳记忆留存效果（容差窗口 \(store.algorithmSettings.learnAheadLimitMinutes) 分钟）。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+
+                Spacer(minLength: 8)
+
+                // 本轮学习战报卡片
+                NemoCard(cornerRadius: 20, padding: 14) {
+                    VStack(spacing: 12) {
+                        HStack {
+                            HStack(spacing: 6) {
+                                Image(systemName: "clock")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.indigo)
+                                Text("本轮学习战报")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                            }
+
+                            Spacer()
+
+                            Text("冷却中 \(coolingCount) \(unitLabel)")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("本轮已学")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+
+                                HStack {
+                                    Text("\(store.completedCount) \(unitLabel)")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text("已推进")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity)
+                            .background(Color.nemoTertiaryGroupedBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("待巩固卡片")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+
+                                HStack {
+                                    Text("\(coolingCount) \(unitLabel)")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text("正在冷却")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity)
+                            .background(Color.nemoTertiaryGroupedBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+
+                // 底部双决策按钮
+                VStack(spacing: 10) {
+                    Button {
+                        Task {
+                            await store.resumeFromWaiting()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "forward.end.fill")
+                                .font(.subheadline.weight(.bold))
+                            Text("提前复习")
+                                .font(.headline.weight(.bold))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .nemoPrimaryActionButtonStyle()
+                    .nemoCapsuleButtonBorderShape()
+                    .tint(.blue)
+
+                    Button {
+                        Task {
+                            await store.pauseForRest()
+                            dismiss()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "cup.and.saucer.fill")
+                                .font(.subheadline.weight(.semibold))
+                            Text("稍后复习，去休息片刻")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(.bordered)
+                    .nemoCapsuleButtonBorderShape()
+                    .tint(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

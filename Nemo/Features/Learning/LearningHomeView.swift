@@ -53,7 +53,8 @@ public struct LearningHomeView: View {
         }
         .background(Color.nemoGroupedBackground)
         .toolbar(.hidden, for: .navigationBar)
-        .task {
+        .task(id: navigateToSession) {
+            guard !navigateToSession else { return }
             store.syncSettings(
                 wordGoal: storedWordGoal,
                 grammarGoal: storedGrammarGoal,
@@ -70,11 +71,6 @@ public struct LearningHomeView: View {
         .onChange(of: storedResetHour) { _, newValue in
             store.resetHour = newValue
             Task { await store.refreshStats() }
-        }
-        .onAppear {
-            Task {
-                await store.refreshStats()
-            }
         }
         .navigationDestination(isPresented: $navigateToSession) {
             LearningSessionView(

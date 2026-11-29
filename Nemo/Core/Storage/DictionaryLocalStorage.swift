@@ -5,6 +5,8 @@ public actor DictionaryLocalStorage {
     public static let shared = DictionaryLocalStorage()
 
     private let fileManager = FileManager.default
+    private var cachedWords: [Word]?
+    private var cachedGrammars: [Grammar]?
 
     private var storageDirectory: URL {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -71,34 +73,48 @@ public actor DictionaryLocalStorage {
     public func saveWords(_ words: [Word]) throws {
         let data = try JSONEncoder().encode(words)
         try data.write(to: wordsFileURL, options: [.atomic])
+        cachedWords = words
     }
 
     /// 从本地沙盒读取全量单词
     public func loadWords() throws -> [Word] {
+        if let cachedWords {
+            return cachedWords
+        }
         guard fileManager.fileExists(atPath: wordsFileURL.path) else {
             return []
         }
         let data = try Data(contentsOf: wordsFileURL)
-        return try JSONDecoder().decode([Word].self, from: data)
+        let decoded = try JSONDecoder().decode([Word].self, from: data)
+        cachedWords = decoded
+        return decoded
     }
 
     /// 持久化写入全量语法数据
     public func saveGrammars(_ grammars: [Grammar]) throws {
         let data = try JSONEncoder().encode(grammars)
         try data.write(to: grammarsFileURL, options: [.atomic])
+        cachedGrammars = grammars
     }
 
     /// 从本地沙盒读取全量语法
     public func loadGrammars() throws -> [Grammar] {
+        if let cachedGrammars {
+            return cachedGrammars
+        }
         guard fileManager.fileExists(atPath: grammarsFileURL.path) else {
             return []
         }
         let data = try Data(contentsOf: grammarsFileURL)
-        return try JSONDecoder().decode([Grammar].self, from: data)
+        let decoded = try JSONDecoder().decode([Grammar].self, from: data)
+        cachedGrammars = decoded
+        return decoded
     }
 
     /// 清空本地词库缓存
     public func clearCache() {
+        cachedWords = nil
+        cachedGrammars = nil
         try? fileManager.removeItem(at: wordsFileURL)
         try? fileManager.removeItem(at: grammarsFileURL)
     }

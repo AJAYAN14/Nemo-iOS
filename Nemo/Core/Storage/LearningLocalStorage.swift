@@ -1,5 +1,134 @@
 import Foundation
 
+/// 本地复习日志记录模型
+public struct ReviewLogRecord: Codable, Sendable, Equatable {
+    public let itemId: Int
+    public let itemType: String
+    public let reviewTimestampMillis: Int64
+    public let intervalDays: Int
+    public let rating: Int
+
+    public init(
+        itemId: Int,
+        itemType: String,
+        reviewTimestampMillis: Int64,
+        intervalDays: Int,
+        rating: Int
+    ) {
+        self.itemId = itemId
+        self.itemType = itemType
+        self.reviewTimestampMillis = reviewTimestampMillis
+        self.intervalDays = intervalDays
+        self.rating = rating
+    }
+}
+
+/// 学习会话断点恢复快照
+public struct LearningSessionSnapshot: Codable, Sendable, Equatable {
+    public let modeKey: String
+    public let learningDay: Int
+    public let itemIds: [Int]
+    public let queueTypesRaw: [String]
+    public let currentIndex: Int
+    public let learningSteps: [Int: Int]
+    public let learningDueTimes: [Int: Int64]
+    public let waitingUntilMillis: Int64
+    public let isAnswerShown: Bool
+    public let totalSessionCount: Int
+    public let completedCount: Int
+    public let isBonusSession: Bool
+    public let updatedAtMillis: Int64
+
+    public init(
+        modeKey: String,
+        learningDay: Int,
+        itemIds: [Int],
+        queueTypesRaw: [String],
+        currentIndex: Int,
+        learningSteps: [Int: Int],
+        learningDueTimes: [Int: Int64],
+        waitingUntilMillis: Int64,
+        isAnswerShown: Bool,
+        totalSessionCount: Int,
+        completedCount: Int,
+        isBonusSession: Bool,
+        updatedAtMillis: Int64
+    ) {
+        self.modeKey = modeKey
+        self.learningDay = learningDay
+        self.itemIds = itemIds
+        self.queueTypesRaw = queueTypesRaw
+        self.currentIndex = currentIndex
+        self.learningSteps = learningSteps
+        self.learningDueTimes = learningDueTimes
+        self.waitingUntilMillis = waitingUntilMillis
+        self.isAnswerShown = isAnswerShown
+        self.totalSessionCount = totalSessionCount
+        self.completedCount = completedCount
+        self.isBonusSession = isBonusSession
+        self.updatedAtMillis = updatedAtMillis
+    }
+}
+
+/// 当日分模式学习战报累计快照
+public struct LearningDailyModeStatsSnapshot: Codable, Sendable, Equatable {
+    public let learningDay: Int
+    public let modeKey: String
+    public var elapsedSeconds: TimeInterval
+    public var currentCombo: Int
+    public var maxCombo: Int
+    public var newCount: Int
+    public var reviewCount: Int
+    public var relearnIds: [Int]
+
+    public var storageKey: String {
+        "\(learningDay)_\(modeKey)"
+    }
+
+    public init(
+        learningDay: Int,
+        modeKey: String,
+        elapsedSeconds: TimeInterval = 0,
+        currentCombo: Int = 0,
+        maxCombo: Int = 0,
+        newCount: Int = 0,
+        reviewCount: Int = 0,
+        relearnIds: [Int] = []
+    ) {
+        self.learningDay = learningDay
+        self.modeKey = modeKey
+        self.elapsedSeconds = elapsedSeconds
+        self.currentCombo = currentCombo
+        self.maxCombo = maxCombo
+        self.newCount = newCount
+        self.reviewCount = reviewCount
+        self.relearnIds = relearnIds
+    }
+}
+
+/// 当日测试与错题卡片追踪记录
+public struct LearningTodayActivityMeta: Codable, Sendable, Equatable {
+    public let learningDay: Int
+    public var testedWordIds: [Int]
+    public var wrongWordIds: [Int]
+    public var testedGrammarIds: [Int]
+    public var wrongGrammarIds: [Int]
+
+    public init(
+        learningDay: Int,
+        testedWordIds: [Int] = [],
+        wrongWordIds: [Int] = [],
+        testedGrammarIds: [Int] = [],
+        wrongGrammarIds: [Int] = []
+    ) {
+        self.learningDay = learningDay
+        self.testedWordIds = testedWordIds
+        self.wrongWordIds = wrongWordIds
+        self.testedGrammarIds = testedGrammarIds
+        self.wrongGrammarIds = wrongGrammarIds
+    }
+}
+
 /// 本地学习进度与卡片状态持久化存储管理器（线程安全 Actor）
 public actor LearningLocalStorage {
     public static let shared = LearningLocalStorage()
@@ -19,10 +148,30 @@ public actor LearningLocalStorage {
         storageDirectory.appendingPathComponent("daily_records.json")
     }
 
+    private var reviewLogsFileURL: URL {
+        storageDirectory.appendingPathComponent("review_logs.json")
+    }
+
+    private var sessionSnapshotsFileURL: URL {
+        storageDirectory.appendingPathComponent("active_session_snapshots.json")
+    }
+
+    private var dailyModeStatsFileURL: URL {
+        storageDirectory.appendingPathComponent("daily_mode_stats.json")
+    }
+
+    private var todayActivityFileURL: URL {
+        storageDirectory.appendingPathComponent("today_activity_meta.json")
+    }
+
     // 常驻内存字典缓存，保障高频 O(1) 零 I/O 访问
     private var statesCache: [Int: WordStudyState] = [:]
     private var grammarStatesCache: [Int: GrammarStudyState] = [:]
     private var recordsCache: [Int: StudyDailyRecord] = [:]
+    private var reviewLogsCache: [ReviewLogRecord] = []
+    private var sessionSnapshotsCache: [String: LearningSessionSnapshot] = [:]
+    private var dailyModeStatsCache: [String: LearningDailyModeStatsSnapshot] = [:]
+    private var todayActivityCache: [Int: LearningTodayActivityMeta] = [:]
     private var isLoaded: Bool = false
 
     /// 支持外部构造注入沙盒路径（主要用于单元测试完全隔离）
@@ -109,6 +258,40 @@ public actor LearningLocalStorage {
                 recordsCache = [:]
             }
         }
+
+        // 4. 加载复习日志、会话断点、当日战报与当日活动追踪
+        reviewLogsCache = loadDecodedArray(from: reviewLogsFileURL)
+        sessionSnapshotsCache = loadDecodedDictionary(from: sessionSnapshotsFileURL)
+        dailyModeStatsCache = loadDecodedDictionary(from: dailyModeStatsFileURL)
+        todayActivityCache = loadDecodedDictionary(from: todayActivityFileURL)
+    }
+
+    private func loadDecodedArray<T: Decodable>(from url: URL) -> [T] {
+        guard fileManager.fileExists(atPath: url.path) else { return [] }
+        do {
+            let data = try Data(contentsOf: url)
+            return try JSONDecoder().decode([T].self, from: data)
+        } catch {
+            backupCorruptedFile(at: url)
+            return []
+        }
+    }
+
+    private func loadDecodedDictionary<K: Hashable & Decodable, V: Decodable>(from url: URL) -> [K: V] {
+        guard fileManager.fileExists(atPath: url.path) else { return [:] }
+        do {
+            let data = try Data(contentsOf: url)
+            return try JSONDecoder().decode([K: V].self, from: data)
+        } catch {
+            backupCorruptedFile(at: url)
+            return [:]
+        }
+    }
+
+    private func persistEncoded<T: Encodable>(_ value: T, to url: URL) throws {
+        try ensureDirectoryExists()
+        let data = try JSONEncoder().encode(value)
+        try data.write(to: url, options: [.atomic])
     }
 
     private func backupCorruptedFile(at fileURL: URL) {
@@ -304,6 +487,99 @@ public actor LearningLocalStorage {
         return recordsCache
     }
 
+    // MARK: - 复习日志、会话断点与当日战报存取 API
+
+    /// 查询指定学习日到期复习单词数（用于今日待复习与明日到期预估）
+    public func getDueWordCount(today: Int) async throws -> Int {
+        try await getDueStudyStates(today: today).count
+    }
+
+    /// 查询指定学习日到期复习语法数（用于今日待复习与明日到期预估）
+    public func getDueGrammarCount(today: Int) async throws -> Int {
+        try await getDueGrammarStudyStates(today: today).count
+    }
+
+    /// 追加单条复习日志并落盘
+    public func appendReviewLog(_ log: ReviewLogRecord) async throws {
+        loadIfNeeded()
+        reviewLogsCache.append(log)
+        try persistEncoded(reviewLogsCache, to: reviewLogsFileURL)
+    }
+
+    /// 读取全部本地复习日志
+    public func getReviewLogs() async throws -> [ReviewLogRecord] {
+        loadIfNeeded()
+        return reviewLogsCache
+    }
+
+    /// 记录当日已考核及答错条目 ID（按学习日去重）
+    public func recordTodayActivity(itemId: Int, isWord: Bool, isWrong: Bool, day: Int) async throws {
+        loadIfNeeded()
+        var meta = todayActivityCache[day] ?? LearningTodayActivityMeta(learningDay: day)
+        if isWord {
+            if !meta.testedWordIds.contains(itemId) {
+                meta.testedWordIds.append(itemId)
+            }
+            if isWrong && !meta.wrongWordIds.contains(itemId) {
+                meta.wrongWordIds.append(itemId)
+            }
+        } else {
+            if !meta.testedGrammarIds.contains(itemId) {
+                meta.testedGrammarIds.append(itemId)
+            }
+            if isWrong && !meta.wrongGrammarIds.contains(itemId) {
+                meta.wrongGrammarIds.append(itemId)
+            }
+        }
+        todayActivityCache[day] = meta
+        try persistEncoded(todayActivityCache, to: todayActivityFileURL)
+    }
+
+    /// 获取指定学习日的测试与错题记录
+    public func getTodayActivity(day: Int) async throws -> LearningTodayActivityMeta? {
+        loadIfNeeded()
+        return todayActivityCache[day]
+    }
+
+    /// 保存学习会话断点快照（按模式隔离）
+    public func saveSessionSnapshot(_ snapshot: LearningSessionSnapshot) async throws {
+        loadIfNeeded()
+        sessionSnapshotsCache[snapshot.modeKey] = snapshot
+        try persistEncoded(sessionSnapshotsCache, to: sessionSnapshotsFileURL)
+    }
+
+    /// 读取指定模式的会话断点快照（跨学习日自动失效清理）
+    public func loadSessionSnapshot(modeKey: String, expectedDay: Int) async throws -> LearningSessionSnapshot? {
+        loadIfNeeded()
+        guard let snapshot = sessionSnapshotsCache[modeKey] else { return nil }
+        if snapshot.learningDay != expectedDay {
+            sessionSnapshotsCache.removeValue(forKey: modeKey)
+            try? persistEncoded(sessionSnapshotsCache, to: sessionSnapshotsFileURL)
+            return nil
+        }
+        return snapshot
+    }
+
+    /// 清除指定模式的会话断点快照
+    public func clearSessionSnapshot(modeKey: String) async throws {
+        loadIfNeeded()
+        sessionSnapshotsCache.removeValue(forKey: modeKey)
+        try persistEncoded(sessionSnapshotsCache, to: sessionSnapshotsFileURL)
+    }
+
+    /// 保存当日分模式学习战报累计快照
+    public func saveDailyModeStats(_ stats: LearningDailyModeStatsSnapshot) async throws {
+        loadIfNeeded()
+        dailyModeStatsCache[stats.storageKey] = stats
+        try persistEncoded(dailyModeStatsCache, to: dailyModeStatsFileURL)
+    }
+
+    /// 读取当日分模式学习战报累计快照
+    public func loadDailyModeStats(day: Int, modeKey: String) async throws -> LearningDailyModeStatsSnapshot? {
+        loadIfNeeded()
+        return dailyModeStatsCache["\(day)_\(modeKey)"]
+    }
+
     // MARK: - 清理与重置
 
     /// 清空所有内存缓存及磁盘持久化文件
@@ -311,9 +587,17 @@ public actor LearningLocalStorage {
         statesCache.removeAll()
         grammarStatesCache.removeAll()
         recordsCache.removeAll()
+        reviewLogsCache.removeAll()
+        sessionSnapshotsCache.removeAll()
+        dailyModeStatsCache.removeAll()
+        todayActivityCache.removeAll()
         try? fileManager.removeItem(at: statesFileURL)
         try? fileManager.removeItem(at: grammarStatesFileURL)
         try? fileManager.removeItem(at: recordsFileURL)
+        try? fileManager.removeItem(at: reviewLogsFileURL)
+        try? fileManager.removeItem(at: sessionSnapshotsFileURL)
+        try? fileManager.removeItem(at: dailyModeStatsFileURL)
+        try? fileManager.removeItem(at: todayActivityFileURL)
         isLoaded = true
     }
 }

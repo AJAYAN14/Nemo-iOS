@@ -196,16 +196,18 @@ public struct TypingPracticeSheet: View {
 
         if trimmedKana == word.hiragana && trimmedKanji == word.japanese {
             feedbackState = .correct
+            SoundEffectService.shared.play(.correct)
             #if canImport(UIKit)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             #endif
 
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
                 dismiss()
             }
         } else {
             feedbackState = .incorrect
+            SoundEffectService.shared.play(.error)
             #if canImport(UIKit)
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             #endif

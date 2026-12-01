@@ -313,6 +313,107 @@ struct MemoryAlgorithmTests {
             try mAssertEqual(dueTomorrow.map(\.wordId).sorted(), [1, 2], "明日埋藏卡片应自动回归待复习列表")
         }
 
+        await run("T07: 水蛭冻结卡片查询与恢复清单逻辑（单词与语法）") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("LeechRecoverTest_\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let storage = LearningLocalStorage(storageDirectory: tempDir)
+            let today = 20020
+
+            let frozenWord = WordStudyState(
+                wordId: 11,
+                repetitionCount: 2,
+                stability: 3.5,
+                difficulty: 7.2,
+                interval: 2,
+                nextReviewDate: today,
+                type: 3,
+                isSkipped: true,
+                lapseCount: 5
+            )
+            let normalWord = WordStudyState(
+                wordId: 12,
+                repetitionCount: 1,
+                stability: 2.0,
+                difficulty: 5.0,
+                interval: 1,
+                nextReviewDate: today,
+                type: 2,
+                isSkipped: false,
+                lapseCount: 1
+            )
+            try await storage.saveStudyStates([frozenWord, normalWord])
+
+            let skippedWords = try await storage.getSkippedStudyStates()
+            try mAssertEqual(skippedWords.map(\.wordId), [11], "应仅筛选出已冻结的单词")
+
+            try await storage.recoverLeechWord(wordId: 11)
+            let skippedWordsAfter = try await storage.getSkippedStudyStates()
+            try mAssert(skippedWordsAfter.isEmpty, "恢复后复学清单应清空")
+
+            let recoveredWord = try await storage.getStudyState(wordId: 11)
+            try mAssertEqual(recoveredWord?.isSkipped, false, "恢复后 isSkipped 应重置为 false")
+            try mAssertEqual(recoveredWord?.lapseCount, 0, "恢复后 lapseCount 应清零")
+
+            let dueWordsAfter = try await storage.getDueStudyStates(today: today)
+            try mAssertEqual(dueWordsAfter.map(\.wordId), [11, 12], "恢复后的单词应重新进入待复习队列")
+
+            let frozenGrammar = GrammarStudyState(
+                grammarId: 21,
+                repetitionCount: 1,
+                stability: 2.5,
+                difficulty: 6.5,
+                interval: 1,
+                nextReviewDate: today,
+                type: 3,
+                isSkipped: true,
+                lapseCount: 6
+            )
+            try await storage.saveGrammarStudyState(frozenGrammar)
+            let skippedGrammars = try await storage.getSkippedGrammarStudyStates()
+            try mAssertEqual(skippedGrammars.map(\.grammarId), [21], "应仅筛选出已冻结的语法")
+
+            try await storage.recoverLeechGrammar(grammarId: 21)
+            let recoveredGrammar = try await storage.getGrammarStudyState(grammarId: 21)
+            try mAssertEqual(recoveredGrammar?.isSkipped, false, "恢复后语法 isSkipped 应为 false")
+            try mAssertEqual(recoveredGrammar?.lapseCount, 0, "恢复后语法 lapseCount 应清零")
+        }
+
+        await run("T08: 跨天学习中项最优先排产对齐 Android SessionLoader") {
+            let policy = LearningSessionPolicy()
+            let today = 20050
+            let learningCard = WordStudyState(
+                wordId: 500,
+                repetitionCount: 0,
+                stability: 0.2,
+                difficulty: 6.0,
+                interval: 1,
+                nextReviewDate: today + 2,
+                type: 1
+            )
+            let dueCard = WordStudyState(
+                wordId: 501,
+                repetitionCount: 2,
+                stability: 8.0,
+                difficulty: 5.0,
+                interval: 8,
+                nextReviewDate: today - 1,
+                lastReviewedDate: today - 9,
+                firstLearnedDate: today - 20,
+                type: 2
+            )
+            let plan = policy.planMicroSession(
+                dueStates: [dueCard],
+                availableNewItems: [901, 902],
+                dailyGoal: 20,
+                completedNewToday: 0,
+                todayReviewedCount: 0,
+                settings: MemoryAlgorithmSettings(sessionBatchSize: 20),
+                today: today,
+                learningItems: [learningCard]
+            )
+            try mAssertEqual(plan.dueItems.map(\.wordId), [500, 501], "跨天学习中项应排在常规待复习项之前")
+        }
+
         print("==================================================")
         print("总计: \(passed + failed), 通过: \(passed), 失败: \(failed)")
         if failed > 0 {

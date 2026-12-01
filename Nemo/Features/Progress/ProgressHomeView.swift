@@ -9,15 +9,22 @@ import SwiftUI
 ///
 /// 汇总展示艾宾浩斯复习曲线、学习轨迹统计、核心词库入口与难点突破专项。
 public struct ProgressHomeView: View {
-    @State private var totalProgressFraction: Double = 0.65
-    @State private var totalMastered: Int = 780
-    @State private var totalWords: Int = 1200
-    @State private var todayLearned: Int = 20
-    @State private var dailyGoal: Int = 20
-    @State private var dailyStreak: Int = 12
-    @State private var totalDue: Int = 14
-    @State private var totalStudyDays: Int = 45
-    @State private var weekStudyDays: Int = 6
+    @AppStorage(LearningPreferencesConfig.Keys.dailyWordGoal) private var storedWordGoal: Int = LearningPreferencesConfig.Defaults.dailyWordGoal
+    @AppStorage(LearningPreferencesConfig.Keys.dailyGrammarGoal) private var storedGrammarGoal: Int = LearningPreferencesConfig.Defaults.dailyGrammarGoal
+    @AppStorage(LearningPreferencesConfig.Keys.learningDayResetHour) private var storedResetHour: Int = LearningPreferencesConfig.Defaults.learningDayResetHour
+
+    @State private var totalProgressFraction: Double = 0.0
+    @State private var totalMastered: Int = 0
+    @State private var totalWords: Int = 0
+    @State private var todayLearned: Int = 0
+    @State private var dailyStreak: Int = 0
+    @State private var totalDue: Int = 0
+    @State private var totalStudyDays: Int = 0
+    @State private var weekStudyDays: Int = 0
+
+    private var combinedDailyGoal: Int {
+        max(storedWordGoal, 1) + max(storedGrammarGoal, 1)
+    }
 
     public init() {}
 
@@ -43,6 +50,18 @@ public struct ProgressHomeView: View {
         .nemoTopAppBarEffect()
         .navigationTitle("进度")
         .navigationBarTitleDisplayMode(.large)
+        .task {
+            await refreshProgressStats()
+        }
+        .onAppear {
+            Task { await refreshProgressStats() }
+        }
+        .onChange(of: storedResetHour) { _, _ in
+            Task { await refreshProgressStats() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NemoLearningSessionDidFinish"))) { _ in
+            Task { await refreshProgressStats() }
+        }
     }
 
     // MARK: - 学习摘要卡片
@@ -52,13 +71,74 @@ public struct ProgressHomeView: View {
             masteredCount: totalMastered,
             totalWords: totalWords,
             todayLearned: todayLearned,
-            dailyGoal: dailyGoal,
+            dailyGoal: combinedDailyGoal,
             unmasteredCount: max(0, totalWords - totalMastered),
             studyStreak: dailyStreak,
             dueCount: totalDue,
             totalStudyDays: totalStudyDays,
             weekStudyDays: weekStudyDays
         )
+    }
+
+    private func refreshProgressStats() async {
+        let resetHour = min(max(storedResetHour, 0), 23)
+        let today = LearningLocalStorage.getLearningDay(resetHour: resetHour)
+
+        let learningStorage = LearningLocalStorage.shared
+        let dictionaryStorage = DictionaryLocalStorage.shared
+
+        let allWords = ((try? await dictionaryStorage.loadWords()) ?? []).filter { !$0.isDelisted }
+        let allGrammars = ((try? await dictionaryStorage.loadGrammars()) ?? []).filter { !$0.isDelisted }
+        let validWordIds = allWords.isEmpty ? nil : Set(allWords.map(\.id))
+        let validGrammarIds = allGrammars.isEmpty ? nil : Set(allGrammars.map(\.id))
+
+        let standardWordCount = allWords.filter { JLPTLevel.ascendingStudyLevels.contains($0.jlptLevel) }.count
+        let resolvedWordTotal = standardWordCount > 0 ? standardWordCount : allWords.count
+        let resolvedTotalItems = resolvedWordTotal + allGrammars.count
+
+        let wordStates = (try? await learningStorage.getAllStudyStates()) ?? [:]
+        let grammarStates = (try? await learningStorage.getAllGrammarStudyStates()) ?? [:]
+        let masteredWords = wordStates.values.filter { state in
+            if let validWordIds, !validWordIds.contains(state.wordId) { return false }
+            return state.repetitionCount > 0 && !state.isSkipped
+        }.count
+        let masteredGrammars = grammarStates.values.filter { state in
+            if let validGrammarIds, !validGrammarIds.contains(state.grammarId) { return false }
+            return state.repetitionCount > 0 && !state.isSkipped
+        }.count
+        let resolvedMastered = masteredWords + masteredGrammars
+
+        let todayRecord = try? await learningStorage.reconcileTodayStudyRecord(
+            today: today,
+            validWordIds: validWordIds,
+            validGrammarIds: validGrammarIds
+        )
+        let resolvedTodayLearned = (todayRecord?.learnedWords ?? 0) + (todayRecord?.learnedGrammars ?? 0)
+
+        let dueWords = (try? await learningStorage.getDueWordCount(today: today, validWordIds: validWordIds)) ?? 0
+        let dueGrammars = (try? await learningStorage.getDueGrammarCount(today: today, validGrammarIds: validGrammarIds)) ?? 0
+
+        let streak = (try? await learningStorage.calculateCurrentStreak(today: today)) ?? 0
+        let allRecords = (try? await learningStorage.getAllRecords()) ?? [:]
+        let activeDays = Set(allRecords.values.filter { $0.totalCount > 0 }.map(\.date))
+
+        self.totalWords = resolvedTotalItems
+        self.totalMastered = resolvedMastered
+        self.totalProgressFraction = resolvedTotalItems > 0
+            ? min(max(Double(resolvedMastered) / Double(resolvedTotalItems), 0.0), 1.0)
+            : 0.0
+        self.todayLearned = resolvedTodayLearned
+        self.totalDue = dueWords + dueGrammars
+        self.dailyStreak = streak
+        self.totalStudyDays = activeDays.count
+        self.weekStudyDays = calculateWeekStudyDays(activeDays: activeDays, today: today)
+    }
+
+    private func calculateWeekStudyDays(activeDays: Set<Int>, today: Int) -> Int {
+        // 1970-01-01 为星期四；按周一为一周起点推算本周首日 EpochDay
+        let dayOfWeekMondayBased = ((today + 3) % 7 + 7) % 7
+        let weekStart = today - dayOfWeekMondayBased
+        return activeDays.filter { $0 >= weekStart && $0 <= today }.count
     }
 
     // MARK: - 统计与分析 分区
@@ -76,13 +156,16 @@ public struct ProgressHomeView: View {
                         showDivider: true
                     )
 
-                    dashboardItemRow(
+                    dashboardNavigationRow(
                         icon: "clock.arrow.circlepath",
                         tint: .purple,
                         title: "历史统计",
                         subtitle: "查看历史学习趋势与记录",
                         showDivider: true
-                    )
+                    ) {
+                        ActivityHeatmapView()
+                            .toolbar(.hidden, for: .tabBar)
+                    }
 
                     dashboardItemRow(
                         icon: "waveform.path.ecg",
@@ -92,13 +175,16 @@ public struct ProgressHomeView: View {
                         showDivider: true
                     )
 
-                    dashboardItemRow(
+                    dashboardNavigationRow(
                         icon: "calendar",
                         tint: .blue,
                         title: "学习日历",
                         subtitle: "按月查看每日学习轨迹",
                         showDivider: false
-                    )
+                    ) {
+                        ActivityHeatmapView()
+                            .toolbar(.hidden, for: .tabBar)
+                    }
                 }
             }
         }
@@ -131,13 +217,15 @@ public struct ProgressHomeView: View {
                         GrammarListView()
                     }
 
-                    dashboardItemRow(
+                    dashboardNavigationRow(
                         icon: "square.grid.2x2.fill",
                         tint: .teal,
                         title: "分类词汇",
                         subtitle: "按场景分类的实用词汇库",
                         showDivider: true
-                    )
+                    ) {
+                        CategoryClassificationView(title: "分类词汇")
+                    }
 
                     dashboardItemRow(
                         icon: "sparkles",
@@ -158,21 +246,25 @@ public struct ProgressHomeView: View {
 
             NemoCard(cornerRadius: 20, padding: 8) {
                 VStack(spacing: 0) {
-                    dashboardItemRow(
+                    dashboardNavigationRow(
                         icon: "gamecontroller.fill",
                         tint: .cyan,
                         title: "分类练习",
                         subtitle: "针对特定场景的强化专项",
                         showDivider: true
-                    )
+                    ) {
+                        CategoryClassificationView(title: "分类练习")
+                    }
 
-                    dashboardItemRow(
+                    dashboardNavigationRow(
                         icon: "flame.circle.fill",
                         tint: .red,
                         title: "难点攻坚",
                         subtitle: "针对易错与记忆顽疾项突破",
                         showDivider: false
-                    )
+                    ) {
+                        LeechManagementView()
+                    }
                 }
             }
         }

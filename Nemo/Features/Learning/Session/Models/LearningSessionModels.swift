@@ -101,6 +101,26 @@ public struct QueueCountState: Equatable, Sendable {
     }
 }
 
+/// 顶部提示横幅类型
+public enum LearningToastStyle: Equatable, Sendable {
+    case success
+    case warning
+    case error
+}
+
+/// 顶部提示横幅模型
+public struct LearningToastBanner: Equatable, Sendable {
+    public let id: UUID
+    public let message: String
+    public let style: LearningToastStyle
+
+    public init(id: UUID = UUID(), message: String, style: LearningToastStyle = .success) {
+        self.id = id
+        self.message = message
+        self.style = style
+    }
+}
+
 /// 学习会话状态机阶段枚举
 public enum LearningSessionStatus: Equatable, Sendable {
     /// 数据与会话队列加载中
@@ -179,7 +199,7 @@ public struct LearningSessionStats: Equatable, Sendable {
         smoothReviewCount: Int? = nil,
         todayDueReviewCount: Int = 0,
         tomorrowReviewForecastCount: Int = 0,
-        dailyGoal: Int = 20,
+        dailyGoal: Int = LearningPreferencesConfig.Defaults.dailyWordGoal,
         completedToday: Int = 0,
         finishScenario: LearningFinishScenario = .allCompleted,
         isBonusSession: Bool = false

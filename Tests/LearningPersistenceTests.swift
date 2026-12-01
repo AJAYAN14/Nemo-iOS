@@ -540,6 +540,82 @@ public final class LearningPersistenceTestSuite: Sendable {
         let zeroStreak = try await storage.calculateCurrentStreak(today: 0)
         try assertEqual(zeroStreak, 2, "负 EpochDay 跨越至 0 连续打卡必须为 2")
     }
+
+    /// P25: removeStudyState / removeGrammarStudyState 支持新卡撤销彻底移除记录并持久化
+    public func testRemoveStudyStateForNewCardUndo() async throws {
+        let sandbox = TestSandbox()
+        defer { sandbox.cleanUp() }
+        let storage = LearningLocalStorage(storageDirectory: sandbox.sandboxURL)
+
+        let wordState = WordStudyState(wordId: 501, repetitionCount: 1, stability: 2.0, type: 2, lastModifiedTime: 123456)
+        let grammarState = GrammarStudyState(grammarId: 601, repetitionCount: 1, stability: 2.0, type: 2, lastModifiedTime: 123456)
+        try await storage.saveStudyState(wordState)
+        try await storage.saveGrammarStudyState(grammarState)
+
+        try await storage.removeStudyState(wordId: 501)
+        try await storage.removeGrammarStudyState(grammarId: 601)
+
+        let reloaded = LearningLocalStorage(storageDirectory: sandbox.sandboxURL)
+        let loadedWord = try await reloaded.getStudyState(wordId: 501)
+        let loadedGrammar = try await reloaded.getGrammarStudyState(grammarId: 601)
+        try assertNil(loadedWord)
+        try assertNil(loadedGrammar)
+    }
+
+    /// P26: getDueStudyStates 覆盖异常 type==0&&rep>0、buriedUntilDay != today 及 validWordIds 过滤
+    public func testDueStudyStatesAnomalyBuryAndDelistFiltering() async throws {
+        let sandbox = TestSandbox()
+        defer { sandbox.cleanUp() }
+        let storage = LearningLocalStorage(storageDirectory: sandbox.sandboxURL)
+        let today = 20050
+
+        let anomalyCard = WordStudyState(wordId: 1, repetitionCount: 2, nextReviewDate: today, type: 0, buriedUntilDay: 0)
+        let buriedTodayCard = WordStudyState(wordId: 2, repetitionCount: 1, nextReviewDate: today, type: 2, buriedUntilDay: today)
+        let buriedYesterdayCard = WordStudyState(wordId: 3, repetitionCount: 1, nextReviewDate: today, type: 2, buriedUntilDay: today - 1)
+        let buriedFutureCard = WordStudyState(wordId: 4, repetitionCount: 1, nextReviewDate: today, type: 2, buriedUntilDay: today + 1)
+        let delistedCard = WordStudyState(wordId: 5, repetitionCount: 1, nextReviewDate: today, type: 2, buriedUntilDay: 0)
+
+        try await storage.saveStudyStates([anomalyCard, buriedTodayCard, buriedYesterdayCard, buriedFutureCard, delistedCard])
+
+        let dueIds = Set((try await storage.getDueStudyStates(today: today, validWordIds: [1, 2, 3, 4])).map(\.wordId))
+        try assertCondition(dueIds.contains(1), "异常 type==0 但 repetitionCount>0 卡片应恢复待复习")
+        try assertCondition(!dueIds.contains(2), "今日埋藏卡片不应出现")
+        try assertCondition(dueIds.contains(3), "昨日埋藏卡片今日应回归")
+        try assertCondition(dueIds.contains(4), "非今日埋藏时间戳回调场景下也应可复用")
+        try assertCondition(!dueIds.contains(5), "不在 validWordIds 中的下架卡片应被排除")
+    }
+
+    /// P27: reconcileTodayStudyRecord 按状态表去重校准并排除暂停/下架项
+    public func testReconcileTodayStudyRecordDeduplication() async throws {
+        let sandbox = TestSandbox()
+        defer { sandbox.cleanUp() }
+        let storage = LearningLocalStorage(storageDirectory: sandbox.sandboxURL)
+        let today = 20060
+
+        try await storage.recordDailyStudy(learnedIncrement: 9, reviewedIncrement: 7, date: today)
+
+        let newTodayWord = WordStudyState(wordId: 11, repetitionCount: 1, lastReviewedDate: today, firstLearnedDate: today, type: 2)
+        let reviewedTodayWord = WordStudyState(wordId: 12, repetitionCount: 3, lastReviewedDate: today, firstLearnedDate: today - 5, type: 2)
+        let skippedTodayWord = WordStudyState(wordId: 13, repetitionCount: 1, lastReviewedDate: today, firstLearnedDate: today, type: 2, isSkipped: true)
+        let delistedTodayWord = WordStudyState(wordId: 14, repetitionCount: 1, lastReviewedDate: today, firstLearnedDate: today, type: 2)
+        try await storage.saveStudyStates([newTodayWord, reviewedTodayWord, skippedTodayWord, delistedTodayWord])
+
+        let reconciled = try await storage.reconcileTodayStudyRecord(today: today, validWordIds: [11, 12, 13])
+        try assertEqual(reconciled.learnedWords, 1, "去重后今日新学应仅统计有效未暂停的 word 11")
+        try assertEqual(reconciled.reviewedWords, 1, "今日复习应统计首次学习早于今日的 word 12")
+    }
+
+    /// P28: lastModifiedTime 编解码与缺失字段旧版 JSON 兼容
+    public func testStudyStateLastModifiedTimeBackwardCompatibility() async throws {
+        let legacyJSON = #"{"wordId":900,"repetitionCount":1,"type":2}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(WordStudyState.self, from: legacyJSON)
+        try assertEqual(decodedLegacy.lastModifiedTime, 0)
+
+        let modern = WordStudyState(wordId: 901, repetitionCount: 1, type: 2, lastModifiedTime: 1_765_000_000_123)
+        let encoded = try JSONEncoder().encode(modern)
+        let decodedModern = try JSONDecoder().decode(WordStudyState.self, from: encoded)
+        try assertEqual(decodedModern.lastModifiedTime, 1_765_000_000_123)
+    }
 }
 
 // MARK: - CLI 命令行独立运行入口
@@ -580,7 +656,11 @@ public struct LearningPersistenceTestsRunner {
             ("P21", "连续打卡 7 天与连续打卡 365 天无缝递增", { try await suite.testContinuousStreakIncrement() }),
             ("P22", "今日未打卡但昨日已打卡的宽限期机制", { try await suite.testGracePeriodYesterdayStreak() }),
             ("P23", "断签 1 天即中断归零，重新打卡从 1 起步", { try await suite.testBrokenStreakReset() }),
-            ("P24", "跨闰年与跨年 EpochDay 连续天数计算正确性", { try await suite.testLeapYearAndNegativeEpochDayStreak() })
+            ("P24", "跨闰年与跨年 EpochDay 连续天数计算正确性", { try await suite.testLeapYearAndNegativeEpochDayStreak() }),
+            ("P25", "removeStudyState / removeGrammarStudyState 新卡撤销移除验证", { try await suite.testRemoveStudyStateForNewCardUndo() }),
+            ("P26", "getDueStudyStates 异常状态/埋藏边界与有效词集过滤验证", { try await suite.testDueStudyStatesAnomalyBuryAndDelistFiltering() }),
+            ("P27", "reconcileTodayStudyRecord 按状态表去重校准验证", { try await suite.testReconcileTodayStudyRecordDeduplication() }),
+            ("P28", "lastModifiedTime 编解码与旧版 JSON 向后兼容验证", { try await suite.testStudyStateLastModifiedTimeBackwardCompatibility() })
         ]
         
         for t in tests {

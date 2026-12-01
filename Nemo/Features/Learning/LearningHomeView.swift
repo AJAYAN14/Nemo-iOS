@@ -12,9 +12,9 @@ public struct LearningHomeView: View {
     @State private var store = LearningHomeStore()
 
     // 监听持久化设置项
-    @AppStorage("settings_daily_word_goal") private var storedWordGoal: Int = 20
-    @AppStorage("settings_daily_grammar_goal") private var storedGrammarGoal: Int = 10
-    @AppStorage("settings_learning_day_reset_hour") private var storedResetHour: Int = 4
+    @AppStorage(LearningPreferencesConfig.Keys.dailyWordGoal) private var storedWordGoal: Int = LearningPreferencesConfig.Defaults.dailyWordGoal
+    @AppStorage(LearningPreferencesConfig.Keys.dailyGrammarGoal) private var storedGrammarGoal: Int = LearningPreferencesConfig.Defaults.dailyGrammarGoal
+    @AppStorage(LearningPreferencesConfig.Keys.learningDayResetHour) private var storedResetHour: Int = LearningPreferencesConfig.Defaults.learningDayResetHour
 
     @State private var username: String = "Nemo"
     @State private var navigateToSession: Bool = false
@@ -37,21 +37,29 @@ public struct LearningHomeView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                // 1. 顶部问候栏与头像
-                greetingHeaderSection
+        ZStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    // 1. 顶部问候栏与头像
+                    greetingHeaderSection
 
-                // 2. 便当盒核心指标布局区
-                bentoGridSection
+                    // 2. 便当盒核心指标布局区
+                    bentoGridSection
 
-                // 3. 学习资源区块
-                learningResourcesSection
+                    // 3. 学习资源区块
+                    learningResourcesSection
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .background(Color.nemoGroupedBackground)
+
+            ForcedNotificationOverlay(notification: store.activeNotification) { id in
+                store.dismissNotification(id)
+            }
+            .zIndex(50)
         }
-        .background(Color.nemoGroupedBackground)
+        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: store.activeNotification?.id)
         .toolbar(.hidden, for: .navigationBar)
         .task(id: navigateToSession) {
             guard !navigateToSession else { return }
@@ -70,6 +78,9 @@ public struct LearningHomeView: View {
         }
         .onChange(of: storedResetHour) { _, newValue in
             store.resetHour = newValue
+            Task { await store.refreshStats() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NemoLearningSessionDidFinish"))) { _ in
             Task { await store.refreshStats() }
         }
         .navigationDestination(isPresented: $navigateToSession) {
@@ -121,19 +132,7 @@ public struct LearningHomeView: View {
             // 控制卡片：连续打卡徽章与模式分段切换
             NemoCard(cornerRadius: 20, padding: 12) {
                 HStack {
-                    // 打卡天数徽章
-                    HStack(spacing: 6) {
-                        Image(systemName: "flame.fill")
-                            .foregroundStyle(.orange)
-                            .font(.subheadline)
-                        Text("\(store.dailyStreak) 天")
-                            .font(.system(.subheadline, design: .rounded, weight: .bold))
-                            .foregroundStyle(.primary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.12))
-                    .clipShape(Capsule())
+                    StreakBadgeEasterEggView(streakDays: store.dailyStreak)
 
                     Spacer()
 
@@ -273,8 +272,9 @@ public struct LearningHomeView: View {
                 .padding(.horizontal, 4)
 
             // 全宽卡片：学习足迹热力图
-            Button {
-                // 热力图详情页入口
+            NavigationLink {
+                ActivityHeatmapView()
+                    .toolbar(.hidden, for: .tabBar)
             } label: {
                 NemoCard(cornerRadius: 20, padding: 16) {
                     HStack(spacing: 14) {
@@ -308,19 +308,25 @@ public struct LearningHomeView: View {
 
             // 均分小卡片第 1 组：五十音图 + 动词活用
             HStack(spacing: 12) {
-                resourceMiniCard(
+                resourceMiniNavigationCard(
                     title: "五十音图",
                     subtitle: "平假名与片假名",
                     icon: "character.book.closed.fill",
                     tint: .blue
-                )
+                ) {
+                    KanaChartView()
+                        .toolbar(.hidden, for: .tabBar)
+                }
 
-                resourceMiniCard(
+                resourceMiniNavigationCard(
                     title: "动词活用",
                     subtitle: "13种变形速查",
                     icon: "arrow.triangle.2.circlepath",
                     tint: .indigo
-                )
+                ) {
+                    VerbConjugationHandbookView()
+                        .toolbar(.hidden, for: .tabBar)
+                }
             }
 
             // 均分小卡片第 2 组：AI 工坊 + AI 阅读
@@ -342,6 +348,19 @@ public struct LearningHomeView: View {
         }
     }
 
+    private func resourceMiniNavigationCard<Destination: View>(
+        title: String,
+        subtitle: String,
+        icon: String,
+        tint: Color,
+        @ViewBuilder destination: () -> Destination
+    ) -> some View {
+        NavigationLink(destination: destination) {
+            resourceMiniCardContent(title: title, subtitle: subtitle, icon: icon, tint: tint)
+        }
+        .buttonStyle(.nemoPressable)
+    }
+
     private func resourceMiniCard(
         title: String,
         subtitle: String,
@@ -350,36 +369,45 @@ public struct LearningHomeView: View {
         action: @escaping () -> Void = {}
     ) -> some View {
         Button(action: action) {
-            NemoCard(cornerRadius: 20, padding: 14) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(tint.opacity(0.12))
-                                .frame(width: 36, height: 36)
-                            Image(systemName: icon)
-                                .font(.subheadline.bold())
-                                .foregroundStyle(tint)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.tertiary)
-                    }
+            resourceMiniCardContent(title: title, subtitle: subtitle, icon: icon, tint: tint)
+        }
+        .buttonStyle(.nemoPressable)
+    }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
+    private func resourceMiniCardContent(
+        title: String,
+        subtitle: String,
+        icon: String,
+        tint: Color
+    ) -> some View {
+        NemoCard(cornerRadius: 20, padding: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(tint.opacity(0.12))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: icon)
                             .font(.subheadline.bold())
-                            .foregroundStyle(.primary)
-                        Text(subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .foregroundStyle(tint)
                     }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.tertiary)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
         }
-        .buttonStyle(.nemoPressable)
     }
 }
 

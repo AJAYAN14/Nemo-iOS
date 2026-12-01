@@ -8,10 +8,12 @@ import SwiftUI
 /// 学习会话主全屏二级视图
 public struct LearningSessionView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("settings_dark_mode_option") private var storedDarkMode: String = "auto"
     @State private var store: LearningSessionStore
     @State private var showReportErrorSheet: Bool = false
     @State private var showLearningOverviewSheet: Bool = false
+    @State private var showQueueExplanationSheet: Bool = false
     @State private var showTypingPracticeSheet: Bool = false
     @State private var showSharePosterSheet: Bool = false
     private let mode: LearningHomeStore.LearningMode
@@ -19,7 +21,7 @@ public struct LearningSessionView: View {
 
     public init(
         mode: LearningHomeStore.LearningMode = .word,
-        dailyGoal: Int = 20,
+        dailyGoal: Int = LearningPreferencesConfig.Defaults.dailyWordGoal,
         store: LearningSessionStore? = nil
     ) {
         self.mode = mode
@@ -96,17 +98,21 @@ public struct LearningSessionView: View {
                                 store.revealAnswer()
                             },
                             onSpeakWord: {
-                                store.speak(text: word.hiragana)
+                                store.speakWord(word)
                             },
-                            onSpeakText: { text in
-                                store.speak(text: text)
+                            onSpeakExample: { japanese, chinese, audioId in
+                                store.speakExample(japanese: japanese, chinese: chinese, id: audioId)
                             },
                             isPlayingAudio: store.isPlayingAudio,
-                            playingText: store.playingText,
+                            playingAudioId: store.playingAudioId,
+                            onTrackClick: {
+                                showQueueExplanationSheet = true
+                            },
                             onPracticeClick: {
                                 showTypingPracticeSheet = true
                             },
-                            isWhiteboardEnabled: store.isWhiteboardEnabled
+                            isWhiteboardEnabled: store.isWhiteboardEnabled,
+                            autoRevealProgress: store.autoRevealProgress
                         )
                     } else if store.mode == .grammar, let grammar = store.currentGrammar {
                         SRSGrammarCardView(
@@ -118,11 +124,16 @@ public struct LearningSessionView: View {
                             onRevealAnswer: {
                                 store.revealAnswer()
                             },
-                            onSpeakText: { text in
-                                store.speak(text: text)
+                            onSpeakExample: { japanese, chinese, audioId in
+                                store.speakExample(japanese: japanese, chinese: chinese, id: audioId)
                             },
                             isPlayingAudio: store.isPlayingAudio,
-                            playingText: store.playingText
+                            playingAudioId: store.playingAudioId,
+                            onTrackClick: {
+                                showQueueExplanationSheet = true
+                            },
+                            isWhiteboardEnabled: store.isWhiteboardEnabled,
+                            autoRevealProgress: store.autoRevealProgress
                         )
                     } else {
                         Spacer()
@@ -172,12 +183,21 @@ public struct LearningSessionView: View {
             }
 
             // 顶部通知横幅
-            if let toast = store.toastMessage {
+            if let banner = store.toastBanner {
                 VStack {
                     HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                        Text(toast)
+                        switch banner.style {
+                        case .success:
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        case .warning:
+                            Image(systemName: "clock.fill")
+                                .foregroundStyle(.orange)
+                        case .error:
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                        }
+                        Text(banner.message)
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.primary)
                     }
@@ -199,10 +219,23 @@ public struct LearningSessionView: View {
             }
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.8), value: store.isSessionFinished)
-        .animation(.easeInOut(duration: 0.25), value: store.toastMessage)
-        .navigationTitle(store.isSessionFinished ? "学习完成" : (mode == .word ? "单词学习" : "语法学习"))
+        .animation(.easeInOut(duration: 0.25), value: store.toastBanner)
+        .navigationTitle(store.isSessionFinished ? "" : (mode == .word ? "单词学习" : "语法学习"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .active:
+                store.resumeActiveTimer()
+            case .inactive, .background:
+                store.pauseActiveTimer()
+            @unknown default:
+                break
+            }
+        }
+        .onDisappear {
+            store.handleViewDisappear()
+        }
         .toolbar {
             if !store.isSessionFinished {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -268,6 +301,9 @@ public struct LearningSessionView: View {
                 store: store,
                 dailyGoal: dailyGoal
             )
+        }
+        .sheet(isPresented: $showQueueExplanationSheet) {
+            QueueExplanationSheet(queueCounts: store.queueCounts)
         }
         .sheet(isPresented: $showReportErrorSheet) {
             ContentReportSheet(
@@ -358,7 +394,7 @@ public struct LearningSessionView: View {
 
             if store.isShowAnswerDelayEnabled {
                 Menu {
-                    ForEach([1, 2, 3, 5], id: \.self) { sec in
+                    ForEach([1, 2, 3, 5, 10], id: \.self) { sec in
                         Button {
                             store.setShowAnswerDelay(seconds: sec)
                         } label: {
@@ -394,7 +430,7 @@ public struct LearningSessionView: View {
 
             if store.isAutoRevealAnswerEnabled {
                 Menu {
-                    ForEach([3, 5, 10], id: \.self) { sec in
+                    ForEach(store.mode == .word ? [3, 5, 10] : [10, 11, 12, 13, 14, 15], id: \.self) { sec in
                         Button {
                             store.setAutoRevealDuration(seconds: sec)
                         } label: {
@@ -672,7 +708,7 @@ struct LearningOverviewSheet: View {
 
     private var percent: Int {
         guard dailyGoal > 0 else { return 0 }
-        return Int((Double(store.completedCount) / Double(dailyGoal)) * 100)
+        return Int((Double(store.todayCompletedNewCount) / Double(dailyGoal)) * 100)
     }
 
     private var estMinutes: Int {
@@ -689,7 +725,7 @@ struct LearningOverviewSheet: View {
                             Text("今日目标完成度")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                            Text("\(store.completedCount) / \(dailyGoal) \(modeText)")
+                            Text("\(store.todayCompletedNewCount) / \(dailyGoal) \(modeText)")
                                 .font(.title3.bold())
                                 .foregroundStyle(.primary)
                         }

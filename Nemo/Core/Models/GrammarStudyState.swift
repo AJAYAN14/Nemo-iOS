@@ -24,6 +24,8 @@ public struct GrammarStudyState: SrsItem, Codable, Sendable, Identifiable, Hasha
     public var buriedUntilDay: Int
     /// 累计遗忘次数（用于水蛭防爆检测）
     public var lapseCount: Int
+    /// 状态最近修改时间戳（Unix 毫秒）
+    public var lastModifiedTime: Int64
 
     enum CodingKeys: String, CodingKey {
         case grammarId
@@ -39,6 +41,7 @@ public struct GrammarStudyState: SrsItem, Codable, Sendable, Identifiable, Hasha
         case isSkipped
         case buriedUntilDay
         case lapseCount
+        case lastModifiedTime
     }
 
     public init(
@@ -54,7 +57,8 @@ public struct GrammarStudyState: SrsItem, Codable, Sendable, Identifiable, Hasha
         isFavorite: Bool = false,
         isSkipped: Bool = false,
         buriedUntilDay: Int = 0,
-        lapseCount: Int = 0
+        lapseCount: Int = 0,
+        lastModifiedTime: Int64 = 0
     ) {
         self.grammarId = grammarId
         self.repetitionCount = repetitionCount
@@ -69,6 +73,7 @@ public struct GrammarStudyState: SrsItem, Codable, Sendable, Identifiable, Hasha
         self.isSkipped = isSkipped
         self.buriedUntilDay = buriedUntilDay
         self.lapseCount = lapseCount
+        self.lastModifiedTime = lastModifiedTime
     }
 
     public init(from decoder: Decoder) throws {
@@ -86,6 +91,7 @@ public struct GrammarStudyState: SrsItem, Codable, Sendable, Identifiable, Hasha
         self.isSkipped = try container.decodeIfPresent(Bool.self, forKey: .isSkipped) ?? false
         self.buriedUntilDay = try container.decodeIfPresent(Int.self, forKey: .buriedUntilDay) ?? 0
         self.lapseCount = try container.decodeIfPresent(Int.self, forKey: .lapseCount) ?? 0
+        self.lastModifiedTime = try container.decodeIfPresent(Int64.self, forKey: .lastModifiedTime) ?? 0
     }
 
     /// 创建全新语法卡片的默认初始状态

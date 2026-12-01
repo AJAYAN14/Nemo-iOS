@@ -5,6 +5,7 @@ import SwiftUI
 @Observable
 final class GrammarListStore {
     var allGrammars: [Grammar] = []
+    var learnedGrammarIds: Set<Int> = []
     var selectedLevel: JLPTLevel = .all
     var selectedFilter: StudyFilter = .all
     var searchText: String = ""
@@ -22,33 +23,56 @@ final class GrammarListStore {
         }
     }
 
+    private var statusAndQueryMatchedGrammars: [Grammar] {
+        allGrammars.filter { grammar in
+            let matchFilter: Bool
+            switch selectedFilter {
+            case .all:
+                matchFilter = true
+            case .learned:
+                matchFilter = learnedGrammarIds.contains(grammar.id)
+            case .unlearned:
+                matchFilter = !learnedGrammarIds.contains(grammar.id)
+            }
+            return matchFilter && grammar.matches(query: searchText)
+        }
+    }
+
+    var filteredTotalCount: Int {
+        statusAndQueryMatchedGrammars.count
+    }
+
     /// 各等级统计字典
     var countsByLevel: [JLPTLevel: Int] {
+        let base = statusAndQueryMatchedGrammars
         var dict: [JLPTLevel: Int] = [:]
         for level in [JLPTLevel.n1, .n2, .n3, .n4, .n5] {
-            dict[level] = allGrammars.filter { $0.level.uppercased() == level.rawValue }.count
+            dict[level] = base.filter { $0.level.uppercased() == level.rawValue }.count
         }
         return dict
     }
 
-    /// 根据当前所选等级与搜索词过滤后的语法列表
+    /// 根据当前所选学习状态、等级与搜索词过滤后的语法列表
     var filteredGrammars: [Grammar] {
-        allGrammars.filter { grammar in
-            let matchLevel: Bool
+        statusAndQueryMatchedGrammars.filter { grammar in
             if selectedLevel == .all {
-                matchLevel = true
-            } else {
-                matchLevel = grammar.level.uppercased() == selectedLevel.rawValue
+                return true
             }
-            let matchQuery = grammar.matches(query: searchText)
-            return matchLevel && matchQuery
+            return grammar.level.uppercased() == selectedLevel.rawValue
         }
+    }
+
+    /// 同步读取本地持久化学习进度，刷新已掌握语法 ID 集合
+    func reloadStudyStates() async {
+        let states = (try? await LearningLocalStorage.shared.getAllGrammarStudyStates()) ?? [:]
+        self.learnedGrammarIds = Set(states.values.filter { $0.repetitionCount > 0 }.map(\.grammarId))
     }
 
     /// 初始化载入：优先读取本地离线沙盒，若无数据则自动触发云端拉取
     func loadInitialData() async {
+        await reloadStudyStates()
         do {
-            let cached = try await DictionaryLocalStorage.shared.loadGrammars()
+            let cached = try await DictionaryLocalStorage.shared.loadGrammars().filter { !$0.isDelisted }
             if !cached.isEmpty {
                 self.allGrammars = cached
                 self.isLoading = false
@@ -76,8 +100,9 @@ final class GrammarListStore {
 
             if !remoteGrammars.isEmpty {
                 try await DictionaryLocalStorage.shared.saveGrammars(remoteGrammars)
-                self.allGrammars = remoteGrammars
+                self.allGrammars = remoteGrammars.filter { !$0.isDelisted }
             }
+            await reloadStudyStates()
             self.isLoading = false
             self.isSyncing = false
             self.syncStatusText = nil
@@ -179,9 +204,9 @@ public struct GrammarListView: View {
                             withAnimation { store.selectedLevel = .all }
                         } label: {
                             if store.selectedLevel == .all {
-                                Label("全部级别 (\(store.allGrammars.count) 条)", systemImage: "checkmark")
+                                Label("全部级别 (\(store.filteredTotalCount) 条)", systemImage: "checkmark")
                             } else {
-                                Text("全部级别 (\(store.allGrammars.count) 条)")
+                                Text("全部级别 (\(store.filteredTotalCount) 条)")
                             }
                         }
 
@@ -219,6 +244,12 @@ public struct GrammarListView: View {
         }
         .task {
             await store.loadInitialData()
+        }
+        .onAppear {
+            Task { await store.reloadStudyStates() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NemoLearningSessionDidFinish"))) { _ in
+            Task { await store.reloadStudyStates() }
         }
     }
 
@@ -300,7 +331,7 @@ public struct GrammarListView: View {
                 .font(.callout.weight(.semibold))
                 .buttonStyle(.borderedProminent)
             } else {
-                Text("暂无 \(store.selectedLevel.title) 级别的语法条目")
+                Text(store.selectedFilter == .all ? "暂无 \(store.selectedLevel.title) 级别的语法条目" : "当前筛选条件下暂无\(store.selectedFilter.title)语法条目")
                     .font(.body)
                     .foregroundStyle(.secondary)
             }

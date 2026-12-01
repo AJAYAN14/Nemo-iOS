@@ -25,21 +25,30 @@ public struct SettingsHomeView: View {
     }
 
     // 学习设置配置
-    @AppStorage("settings_daily_word_goal") private var dailyWordGoal: Int = 20
-    @AppStorage("settings_daily_grammar_goal") private var dailyGrammarGoal: Int = 10
-    @AppStorage("settings_learning_day_reset_hour") private var learningDayResetHour: Int = 4
-    @AppStorage("settings_random_extract_new_content") private var isRandomNewContentEnabled: Bool = false
-    @AppStorage(MemoryAlgorithmConfig.Keys.targetRetention) private var targetRetention: Double = 0.90
+    @AppStorage(LearningPreferencesConfig.Keys.dailyWordGoal) private var dailyWordGoal: Int = LearningPreferencesConfig.Defaults.dailyWordGoal
+    @AppStorage(LearningPreferencesConfig.Keys.dailyGrammarGoal) private var dailyGrammarGoal: Int = LearningPreferencesConfig.Defaults.dailyGrammarGoal
+    @AppStorage(LearningPreferencesConfig.Keys.learningDayResetHour) private var learningDayResetHour: Int = LearningPreferencesConfig.Defaults.learningDayResetHour
+    @AppStorage(LearningPreferencesConfig.Keys.isRandomNewContentEnabled) private var isRandomNewContentEnabled: Bool = LearningPreferencesConfig.Defaults.isRandomNewContentEnabled
+    @AppStorage(MemoryAlgorithmConfig.Keys.targetRetention) private var targetRetention: Double = MemoryAlgorithmSettings.defaultSettings.targetRetention
 
-    private let wordGoalOptions: [Int] = [5, 10, 20, 30, 50]
-    private let grammarGoalOptions: [Int] = [5, 10, 15, 20, 25]
-    private let resetHourOptions: [(hour: Int, label: String)] = [
-        (0, "00:00"),
-        (2, "02:00"),
-        (4, "04:00"),
-        (5, "05:00"),
-        (6, "06:00")
-    ]
+    @State private var showRandomConfirmAlert: Bool = false
+    @State private var pendingRandomValue: Bool = LearningPreferencesConfig.Defaults.isRandomNewContentEnabled
+    @State private var toastMessage: String? = nil
+    @State private var toastTask: Task<Void, Never>? = nil
+
+    private let wordGoalOptions: [Int] = LearningPreferencesConfig.Options.wordGoalOptions
+    private let grammarGoalOptions: [Int] = LearningPreferencesConfig.Options.grammarGoalOptions
+    private let resetHourOptions: [(hour: Int, label: String)] = LearningPreferencesConfig.Options.resetHourOptions
+
+    private func showToast(_ message: String) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            toastMessage = nil
+        }
+    }
 
     public init() {}
 
@@ -213,14 +222,34 @@ public struct SettingsHomeView: View {
                 HStack(spacing: 12) {
                     settingIcon(systemName: "shuffle", color: .teal)
 
-                    Text("新内容乱序抽取")
-                        .font(.body)
-                        .foregroundStyle(.primary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("新内容乱序抽取")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                        Text(isRandomNewContentEnabled ? "随机抽取新内容" : "按顺序抽取新内容")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     Spacer()
 
-                    Toggle("", isOn: $isRandomNewContentEnabled)
-                        .labelsHidden()
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { isRandomNewContentEnabled },
+                            set: { nextValue in
+                                guard nextValue != isRandomNewContentEnabled else { return }
+                                pendingRandomValue = nextValue
+                                showRandomConfirmAlert = true
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    pendingRandomValue = !isRandomNewContentEnabled
+                    showRandomConfirmAlert = true
                 }
 
                 // 5. 记忆算法配置
@@ -373,6 +402,49 @@ public struct SettingsHomeView: View {
         } message: {
             Text("确定要退出当前登录账号吗？本地单用户会话将被安全抹除。")
         }
+        .alert(pendingRandomValue ? "开启乱序抽取" : "关闭乱序抽取", isPresented: $showRandomConfirmAlert) {
+            Button("取消", role: .cancel) {}
+            Button("确定") {
+                isRandomNewContentEnabled = pendingRandomValue
+            }
+        } message: {
+            Text(
+                pendingRandomValue
+                    ? "确定要开启新内容乱序抽取吗？开启后将在同等级内随机抽取新内容（下一次开始新学习或加餐时生效，当前进行中的会话不受影响）。"
+                    : "确定要关闭新内容乱序抽取吗？关闭后将按顺序抽取新内容（下一次开始新学习或加餐时生效，当前进行中的会话不受影响）。"
+            )
+        }
+        .onChange(of: dailyWordGoal) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            showToast("每日单词目标已更新为 \(newValue) 个")
+        }
+        .onChange(of: dailyGrammarGoal) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            showToast("每日语法目标已更新为 \(newValue) 条")
+        }
+        .overlay(alignment: .top) {
+            if let toast = toastMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(toast)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.ultraThickMaterial)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.12), radius: 8, y: 4)
+                .padding(.top, 12)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: toastMessage)
     }
 }
 

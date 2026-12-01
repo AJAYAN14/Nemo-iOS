@@ -94,12 +94,13 @@ public struct SRSLearningCardView: View {
     public let queueCounts: QueueCountState
     public let onRevealAnswer: () -> Void
     public let onSpeakWord: () -> Void
-    public let onSpeakText: (String) -> Void
+    public let onSpeakExample: (String, String?, String) -> Void
     public let isPlayingAudio: Bool
-    public let playingText: String?
+    public let playingAudioId: String?
     public var onTrackClick: (() -> Void)?
     public var onPracticeClick: (() -> Void)?
     public var isWhiteboardEnabled: Bool
+    public var autoRevealProgress: Double?
 
     @State private var showInCardWhiteboard: Bool = false
 
@@ -111,12 +112,13 @@ public struct SRSLearningCardView: View {
         queueCounts: QueueCountState = QueueCountState(),
         onRevealAnswer: @escaping () -> Void,
         onSpeakWord: @escaping () -> Void,
-        onSpeakText: @escaping (String) -> Void = { _ in },
+        onSpeakExample: @escaping (String, String?, String) -> Void = { _, _, _ in },
         isPlayingAudio: Bool = false,
-        playingText: String? = nil,
+        playingAudioId: String? = nil,
         onTrackClick: (() -> Void)? = nil,
         onPracticeClick: (() -> Void)? = nil,
-        isWhiteboardEnabled: Bool = false
+        isWhiteboardEnabled: Bool = false,
+        autoRevealProgress: Double? = nil
     ) {
         self.word = word
         self.isAnswerShown = isAnswerShown
@@ -125,12 +127,13 @@ public struct SRSLearningCardView: View {
         self.queueCounts = queueCounts
         self.onRevealAnswer = onRevealAnswer
         self.onSpeakWord = onSpeakWord
-        self.onSpeakText = onSpeakText
+        self.onSpeakExample = onSpeakExample
         self.isPlayingAudio = isPlayingAudio
-        self.playingText = playingText
+        self.playingAudioId = playingAudioId
         self.onTrackClick = onTrackClick
         self.onPracticeClick = onPracticeClick
         self.isWhiteboardEnabled = isWhiteboardEnabled
+        self.autoRevealProgress = autoRevealProgress
     }
 
     public var body: some View {
@@ -187,74 +190,87 @@ public struct SRSLearningCardView: View {
 
     // MARK: - 1. 问题卡片 (Question Area)
     private var questionCardSection: some View {
-        VStack(spacing: 20) {
-            // 顶栏三段式：JLPT 徽章 (左) + 跑道进度条 (中) + 状态徽章 (右)
-            HStack(alignment: .center) {
-                // 左侧 JLPT 徽章 (高 34pt)
-                Text(word.level.uppercased())
-                    .font(.system(size: 14, weight: .black, design: .rounded))
-                    .foregroundStyle(word.jlptLevel.accentColor)
-                    .padding(.horizontal, 14)
-                    .frame(height: 34)
-                    .background(word.jlptLevel.accentColor.opacity(0.12))
-                    .clipShape(Capsule())
+        ZStack(alignment: .top) {
+            VStack(spacing: 20) {
+                // 顶栏三段式：JLPT 徽章 (左) + 跑道进度条 (中) + 状态徽章 (右)
+                HStack(alignment: .center) {
+                    // 左侧 JLPT 徽章 (高 34pt)
+                    Text(word.level.uppercased())
+                        .font(.system(size: 14, weight: .black, design: .rounded))
+                        .foregroundStyle(word.jlptLevel.accentColor)
+                        .padding(.horizontal, 14)
+                        .frame(height: 34)
+                        .background(word.jlptLevel.accentColor.opacity(0.12))
+                        .clipShape(Capsule())
 
-                Spacer()
+                    Spacer()
 
-                // 中间 400米跑道进度指示条
-                LearningTrackProgressIndicator(
-                    progress: progress,
-                    queueCounts: queueCounts,
-                    onTrackClick: onTrackClick
-                )
+                    // 中间 400米跑道进度指示条
+                    LearningTrackProgressIndicator(
+                        progress: progress,
+                        queueCounts: queueCounts,
+                        onTrackClick: onTrackClick
+                    )
 
-                Spacer()
+                    Spacer()
 
-                // 右侧状态徽章 (高 34pt)
-                Text(badgeType.rawValue)
-                    .font(.system(size: 14, weight: .black, design: .rounded))
-                    .foregroundStyle(badgeType.tintColor)
-                    .padding(.horizontal, 14)
-                    .frame(height: 34)
-                    .background(badgeType.tintColor.opacity(0.12))
-                    .clipShape(Capsule())
-            }
-
-            // 中央日文大字 (48pt Heavy 衬线体)
-            VStack(spacing: 8) {
-                Text(word.japanese)
-                    .font(.system(size: 48, weight: .heavy, design: .serif))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.center)
-                    .minimumScaleFactor(0.7)
-                    .lineLimit(2)
-                    .padding(.horizontal, 12)
-
-                // 答案展开态显示蓝色平假名，未展开态显示思考提示
-                if isAnswerShown {
-                    Text(word.hiragana)
-                        .font(.system(size: 20, weight: .medium, design: .serif))
-                        .foregroundStyle(Color.blue)
-                        .transition(.opacity)
-                } else {
-                    Text("回想单词发音")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.secondary.opacity(0.7))
-                        .padding(.top, 2)
-                        .transition(.opacity)
+                    // 右侧状态徽章 (高 34pt)
+                    Text(badgeType.rawValue)
+                        .font(.system(size: 14, weight: .black, design: .rounded))
+                        .foregroundStyle(badgeType.tintColor)
+                        .padding(.horizontal, 14)
+                        .frame(height: 34)
+                        .background(badgeType.tintColor.opacity(0.12))
+                        .clipShape(Capsule())
                 }
+
+                // 中央日文大字 (48pt Heavy 衬线体)
+                VStack(spacing: 8) {
+                    Text(word.japanese)
+                        .font(.system(size: 48, weight: .heavy, design: .serif))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                        .minimumScaleFactor(0.7)
+                        .lineLimit(2)
+                        .padding(.horizontal, 12)
+
+                    // 答案展开态显示蓝色平假名，未展开态显示思考提示
+                    if isAnswerShown {
+                        Text(word.hiragana)
+                            .font(.system(size: 20, weight: .medium, design: .serif))
+                            .foregroundStyle(Color.blue)
+                            .transition(.opacity)
+                    } else {
+                        Text("回想单词发音")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.secondary.opacity(0.7))
+                            .padding(.top, 2)
+                            .transition(.opacity)
+                    }
+                }
+                .padding(.vertical, 16)
             }
-            .padding(.vertical, 16)
+            .padding(18)
+            .frame(maxWidth: .infinity)
+            .background(Color.nemoSecondaryGroupedBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.05), radius: 12, x: 0, y: 4)
+
+            if let autoProgress = autoRevealProgress, autoProgress > 0 {
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(Color.blue.opacity(0.75))
+                        .frame(width: geo.size.width * min(max(autoProgress, 0), 1), height: 3.5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: 3.5)
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 26, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 26))
+            }
         }
-        .padding(18)
-        .frame(maxWidth: .infinity)
-        .background(Color.nemoSecondaryGroupedBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.05), radius: 12, x: 0, y: 4)
     }
 
     // MARK: - 2. 思考占位卡片 (Think Area)
@@ -311,7 +327,8 @@ public struct SRSLearningCardView: View {
 
                 HStack(spacing: 8) {
                     // 1. 单词朗读按钮 (44×44pt)
-                    let isWordAudioPlaying = isPlayingAudio && (playingText == word.japanese || playingText == word.hiragana)
+                    let wordAudioId = "word_\(word.id)"
+                    let isWordAudioPlaying = isPlayingAudio && playingAudioId == wordAudioId
                     Button {
                         onSpeakWord()
                     } label: {
@@ -389,7 +406,8 @@ public struct SRSLearningCardView: View {
 
                     ForEach(examples.indices, id: \.self) { idx in
                         let item = examples[idx]
-                        exampleSentenceRow(sentence: item.sentence, gloss: item.gloss)
+                        let audioId = "example_\(word.id)_\(idx + 1)"
+                        exampleSentenceRow(sentence: item.sentence, gloss: item.gloss, audioId: audioId)
                     }
                 }
                 .padding(.top, 4)
@@ -422,12 +440,17 @@ public struct SRSLearningCardView: View {
     }
 
     /// 单条例句视图
-    private func exampleSentenceRow(sentence: String, gloss: String?) -> some View {
-        HStack(alignment: .center, spacing: 10) {
+    private func exampleSentenceRow(sentence: String, gloss: String?, audioId: String) -> some View {
+        let isRowPlaying = isPlayingAudio && playingAudioId == audioId
+        return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(sentence)
-                    .font(.system(size: 14, weight: .medium, design: .serif))
-                    .foregroundStyle(.primary)
+                NemoFuriganaText(
+                    sentence,
+                    baseFont: .system(size: 14, weight: .medium, design: .serif),
+                    baseColor: .primary,
+                    furiganaFontSize: 9,
+                    furiganaColor: .secondary
+                )
 
                 if let gloss = gloss, !gloss.isEmpty {
                     Text(gloss)
@@ -439,11 +462,12 @@ public struct SRSLearningCardView: View {
             Spacer()
 
             Button {
-                onSpeakText(sentence)
+                onSpeakExample(sentence, gloss, audioId)
             } label: {
-                Image(systemName: isPlayingAudio && playingText == sentence ? "waveform" : "speaker.wave.1.fill")
+                Image(systemName: isRowPlaying ? "waveform" : "speaker.wave.1.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(Color.blue)
+                    .symbolEffect(.pulse, isActive: isRowPlaying)
                     .frame(width: 32, height: 32)
                     .background(Color.blue.opacity(0.08))
                     .clipShape(Circle())

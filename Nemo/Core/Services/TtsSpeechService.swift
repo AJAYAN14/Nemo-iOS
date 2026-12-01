@@ -17,10 +17,11 @@ public final class TtsSpeechService: NSObject, ObservableObject, AVSpeechSynthes
 
     private let synthesizer = AVSpeechSynthesizer()
     private var onFinishedCallback: (() -> Void)?
-    private var currentUtterance: AVSpeechUtterance?
+    private var queuedUtterances: [AVSpeechUtterance] = []
 
     @Published public private(set) var isSpeaking: Bool = false
     @Published public private(set) var currentSpeakingText: String? = nil
+    @Published public private(set) var currentPlayingId: String? = nil
 
     private override init() {
         super.init()
@@ -51,36 +52,12 @@ public final class TtsSpeechService: NSObject, ObservableObject, AVSpeechSynthes
         #endif
     }
 
-    /// 朗读指定文本
-    /// - Parameters:
-    ///   - text: 待发音文本（单词发音请传入平假名以确保多音字音准）
-    ///   - language: 语言代码（如 ja-JP 或 zh-CN）
-    ///   - completion: 朗读完成或被中断时的回调
-    public func speak(
-        text: String,
-        language: String = "ja-JP",
-        completion: (() -> Void)? = nil
-    ) {
-        stop()
+    private func makeUtterance(text: String, language: String) -> AVSpeechUtterance? {
+        let cleaned = FuriganaParser.stripAnnotations(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
 
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            completion?()
-            return
-        }
-
-        self.onFinishedCallback = completion
-        self.isSpeaking = true
-        self.currentSpeakingText = text
-
-        configureAudioSession()
-
-        let utterance = AVSpeechUtterance(string: text)
-
-        // 读取用户偏好设置
+        let utterance = AVSpeechUtterance(string: cleaned)
         let selectedVoiceName: String
-        let rateMultiplier: Double
-        let pitchMultiplier: Double
-
         if language.lowercased().hasPrefix("ja") {
             selectedVoiceName = UserDefaults.standard.string(forKey: "settings_tts_voice_name") ?? "Kyoko"
         } else {
@@ -88,10 +65,9 @@ public final class TtsSpeechService: NSObject, ObservableObject, AVSpeechSynthes
         }
 
         let storedSpeed = UserDefaults.standard.double(forKey: "settings_tts_speed")
-        rateMultiplier = storedSpeed > 0 ? storedSpeed : 1.0
-
+        let rateMultiplier = storedSpeed > 0 ? storedSpeed : 1.0
         let storedPitch = UserDefaults.standard.double(forKey: "settings_tts_pitch")
-        pitchMultiplier = storedPitch > 0 ? storedPitch : 1.0
+        let pitchMultiplier = storedPitch > 0 ? storedPitch : 1.0
 
         let defaultRate = Double(AVSpeechUtteranceDefaultSpeechRate)
         utterance.rate = Float(min(max(rateMultiplier * defaultRate, Double(AVSpeechUtteranceMinimumSpeechRate)), Double(AVSpeechUtteranceMaximumSpeechRate)))
@@ -106,18 +82,88 @@ public final class TtsSpeechService: NSObject, ObservableObject, AVSpeechSynthes
             utterance.voice = fallbackVoice
         }
 
+        return utterance
+    }
+
+    /// 朗读指定单语文本（支持同文本或同 ID 再次点击暂停）
+    public func speak(
+        text: String,
+        language: String = "ja-JP",
+        id: String? = nil,
+        completion: (() -> Void)? = nil
+    ) {
+        if let id, currentPlayingId == id, isSpeaking {
+            stop()
+            completion?()
+            return
+        }
+
+        stop()
+
+        guard let utterance = makeUtterance(text: text, language: language) else {
+            completion?()
+            return
+        }
+
+        self.onFinishedCallback = completion
+        self.isSpeaking = true
+        self.currentSpeakingText = text
+        self.currentPlayingId = id ?? text
+        self.queuedUtterances = [utterance]
+
+        configureAudioSession()
         synthesizer.speak(utterance)
-        self.currentUtterance = utterance
+    }
+
+    /// 顺序朗读日语与中文释义（正在播放同 ID 时再次点击则停止）
+    public func speakBilingual(
+        japanese: String,
+        chinese: String?,
+        id: String,
+        completion: (() -> Void)? = nil
+    ) {
+        if currentPlayingId == id, isSpeaking {
+            stop()
+            completion?()
+            return
+        }
+
+        stop()
+
+        var utterances: [AVSpeechUtterance] = []
+        if let jpUtterance = makeUtterance(text: japanese, language: "ja-JP") {
+            utterances.append(jpUtterance)
+        }
+        if let chinese, let cnUtterance = makeUtterance(text: chinese, language: "zh-CN") {
+            utterances.append(cnUtterance)
+        }
+
+        guard !utterances.isEmpty else {
+            completion?()
+            return
+        }
+
+        self.onFinishedCallback = completion
+        self.isSpeaking = true
+        self.currentSpeakingText = japanese
+        self.currentPlayingId = id
+        self.queuedUtterances = utterances
+
+        configureAudioSession()
+        for utterance in utterances {
+            synthesizer.speak(utterance)
+        }
     }
 
     /// 立即停止发音
     public func stop() {
-        self.currentUtterance = nil
+        self.queuedUtterances.removeAll()
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
         isSpeaking = false
         currentSpeakingText = nil
+        currentPlayingId = nil
         let callback = onFinishedCallback
         onFinishedCallback = nil
         callback?()
@@ -128,10 +174,12 @@ public final class TtsSpeechService: NSObject, ObservableObject, AVSpeechSynthes
 
     nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            guard utterance === self.currentUtterance else { return }
-            self.currentUtterance = nil
+            guard let index = self.queuedUtterances.firstIndex(where: { $0 === utterance }) else { return }
+            self.queuedUtterances.remove(at: index)
+            guard self.queuedUtterances.isEmpty else { return }
             self.isSpeaking = false
             self.currentSpeakingText = nil
+            self.currentPlayingId = nil
             let callback = self.onFinishedCallback
             self.onFinishedCallback = nil
             callback?()
@@ -141,10 +189,11 @@ public final class TtsSpeechService: NSObject, ObservableObject, AVSpeechSynthes
 
     nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            guard utterance === self.currentUtterance else { return }
-            self.currentUtterance = nil
+            guard self.queuedUtterances.contains(where: { $0 === utterance }) else { return }
+            self.queuedUtterances.removeAll()
             self.isSpeaking = false
             self.currentSpeakingText = nil
+            self.currentPlayingId = nil
             let callback = self.onFinishedCallback
             self.onFinishedCallback = nil
             callback?()

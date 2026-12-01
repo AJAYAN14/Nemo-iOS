@@ -37,7 +37,7 @@ public struct Word: Identifiable, Codable, Sendable, Hashable {
     ) {
         self.id = id
         self.rawId = rawId
-        self.japanese = japanese
+        self.japanese = Self.resolveDisplayedJapanese(japanese: japanese, hiragana: hiragana)
         self.hiragana = hiragana
         self.chinese = chinese
         self.level = level
@@ -50,6 +50,62 @@ public struct Word: Identifiable, Codable, Sendable, Hashable {
         self.gloss3 = gloss3
         self.isDelisted = isDelisted
         self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedJapanese = try container.decode(String.self, forKey: .japanese)
+        let decodedHiragana = try container.decode(String.self, forKey: .hiragana)
+
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.rawId = try container.decodeIfPresent(String.self, forKey: .rawId)
+        self.japanese = Self.resolveDisplayedJapanese(japanese: decodedJapanese, hiragana: decodedHiragana)
+        self.hiragana = decodedHiragana
+        self.chinese = try container.decode(String.self, forKey: .chinese)
+        self.level = try container.decode(String.self, forKey: .level)
+        self.pos = try container.decodeIfPresent(String.self, forKey: .pos)
+        self.example1 = try container.decodeIfPresent(String.self, forKey: .example1)
+        self.gloss1 = try container.decodeIfPresent(String.self, forKey: .gloss1)
+        self.example2 = try container.decodeIfPresent(String.self, forKey: .example2)
+        self.gloss2 = try container.decodeIfPresent(String.self, forKey: .gloss2)
+        self.example3 = try container.decodeIfPresent(String.self, forKey: .example3)
+        self.gloss3 = try container.decodeIfPresent(String.self, forKey: .gloss3)
+        self.isDelisted = try container.decodeIfPresent(Bool.self, forKey: .isDelisted) ?? false
+        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+
+    public static func isEnglishLoanwordSource(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        var hasLatinLetter = false
+        let allowedSymbols = CharacterSet(charactersIn: " -/._()&'\"·・~～〜（）‘’“”")
+
+        for scalar in trimmed.unicodeScalars {
+            let value = scalar.value
+            if (0x4E00...0x9FFF).contains(value) || (0x3400...0x4DBF).contains(value) {
+                return false
+            }
+            if (0x3040...0x30FF).contains(value) {
+                return false
+            }
+            let isLatin = (0x41...0x5A).contains(value) || (0x61...0x7A).contains(value)
+            let isDigit = (0x30...0x39).contains(value)
+            if isLatin {
+                hasLatinLetter = true
+            } else if !isDigit && !allowedSymbols.contains(scalar) {
+                return false
+            }
+        }
+        return hasLatinLetter
+    }
+
+    private static func resolveDisplayedJapanese(japanese: String, hiragana: String) -> String {
+        if isEnglishLoanwordSource(japanese),
+           !hiragana.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return hiragana
+        }
+        return japanese
     }
 
     enum CodingKeys: String, CodingKey {

@@ -22,4 +22,11 @@ public protocol SrsCalculatorProtocol: Sendable {
 
     /// 最优复习间隔（取整天数）
     func nextIntervalDays(stability: Double) -> Int
+
+    /// 通知一次复习完成，用于触发周期性参数重优化
+    func notifyReviewCompleted()
+}
+
+public extension SrsCalculatorProtocol {
+    func notifyReviewCompleted() {}
 }

@@ -98,30 +98,55 @@ public final class GoalAndGrammarLinkageTests: @unchecked Sendable {
         try gAssertEqual(state.type, 2, "状态类型更新错误")
     }
 
-    // G03: 逻辑学习日推算（对比凌晨与白天）
+    // G03: 逻辑学习日推算（对比凌晨、白天与跨时区绝对 EpochDay 一致性）
     public static func testLearningDayCalculation() throws {
-        var calendar = Calendar.current
-        calendar.timeZone = TimeZone.current
+        let shanghaiTZ = TimeZone(identifier: "Asia/Shanghai")!
+        let utcTZ = TimeZone(secondsFromGMT: 0)!
+        let laTZ = TimeZone(identifier: "America/Los_Angeles")!
 
-        // 构造一个当天的上午 10:00 (大于 4:00 重置时间)
-        var compDay = DateComponents()
-        compDay.year = 2026
-        compDay.month = 11
-        compDay.day = 23
-        compDay.hour = 10
-        let dateDay = calendar.date(from: compDay)!
-        let epochDay1 = LearningLocalStorage.getLearningDay(from: dateDay, resetHour: 4)
+        func makeDate(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0, timeZone: TimeZone) -> Date {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            var comp = DateComponents()
+            comp.year = year
+            comp.month = month
+            comp.day = day
+            comp.hour = hour
+            comp.minute = minute
+            comp.timeZone = timeZone
+            return calendar.date(from: comp)!
+        }
 
-        // 构造一个当天的凌晨 02:00 (小于 4:00 重置时间，应算作前一天)
-        var compNight = DateComponents()
-        compNight.year = 2026
-        compNight.month = 11
-        compNight.day = 23
-        compNight.hour = 2
-        let dateNight = calendar.date(from: compNight)!
-        let epochDay2 = LearningLocalStorage.getLearningDay(from: dateNight, resetHour: 4)
+        // 东八区 2026-11-23 10:00 (大于 4:00 重置时间 -> 2026-11-23 -> 20780)
+        let dateDay = makeDate(2026, 11, 23, 10, timeZone: shanghaiTZ)
+        let epochDay1 = LearningLocalStorage.getLearningDay(from: dateDay, resetHour: 4, timeZone: shanghaiTZ)
+
+        // 东八区 2026-11-23 02:00 (小于 4:00 重置时间 -> 2026-11-22 -> 20779)
+        let dateNight = makeDate(2026, 11, 23, 2, timeZone: shanghaiTZ)
+        let epochDay2 = LearningLocalStorage.getLearningDay(from: dateNight, resetHour: 4, timeZone: shanghaiTZ)
+
+        // 东八区 2026-11-23 00:30 在 resetHour = 0 时应归入当天 (20780)
+        let dateMidnight = makeDate(2026, 11, 23, 0, 30, timeZone: shanghaiTZ)
+        let epochDayResetZero = LearningLocalStorage.getLearningDay(from: dateMidnight, resetHour: 0, timeZone: shanghaiTZ)
+
+        // 同一个本地日历日 2026-11-23 10:00 在 UTC 与西八区均应返回 20780
+        let epochUtc = LearningLocalStorage.getLearningDay(
+            from: makeDate(2026, 11, 23, 10, timeZone: utcTZ),
+            resetHour: 4,
+            timeZone: utcTZ
+        )
+        let epochLa = LearningLocalStorage.getLearningDay(
+            from: makeDate(2026, 11, 23, 10, timeZone: laTZ),
+            resetHour: 4,
+            timeZone: laTZ
+        )
 
         try gAssertEqual(epochDay1 - epochDay2, 1, "凌晨2点应归入前一个逻辑学习日，与上午10点差1天")
+        try gAssertEqual(epochDay1, 20780, "东八区 2026-11-23 上午 10 点 EpochDay 应与 Android LocalDate.toEpochDay 一致为 20780")
+        try gAssertEqual(epochDay2, 20779, "东八区 2026-11-23 凌晨 2 点 EpochDay 应为 20779")
+        try gAssertEqual(epochDayResetZero, 20780, "resetHour=0 时凌晨 00:30 应归入当天 20780")
+        try gAssertEqual(epochUtc, 20780, "UTC 2026-11-23 上午 10 点 EpochDay 应为 20780")
+        try gAssertEqual(epochLa, 20780, "西八区 2026-11-23 上午 10 点 EpochDay 应为 20780")
     }
 
     // G04 & G05: 语法卡片持久化保存与批量查询

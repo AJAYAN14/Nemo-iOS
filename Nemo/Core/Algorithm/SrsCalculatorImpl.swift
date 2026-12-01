@@ -1,59 +1,161 @@
 import Foundation
 
 /// 基于 FSRS 6 的业务级 SRS 计算器实现
-public final class SrsCalculatorImpl: SrsCalculatorProtocol, Sendable {
-    public let fsrs: FsrsAlgorithm
+public final class SrsCalculatorImpl: SrsCalculatorProtocol, @unchecked Sendable {
+    public typealias ReviewLogProvider = @Sendable (Int) async throws -> [FsrsReviewLogSample]
+
+    private static let minRetention: Double = 0.70
+    private static let maxRetention: Double = 0.97
+    private static let reOptimizeThreshold: Int = 200
+    private static let optimizationLogLimit: Int = 1500
+
+    private let lock = NSLock()
+    private var currentParameters: [Double]
+    private var currentRetention: Double
+    private var currentFsrs: FsrsAlgorithm
+    private var reviewsSinceLastOptimization: Int = 0
+    private var optimizing: Bool = false
+
     private let retentionOverride: Double?
     private let readRetentionFromDefaults: Bool
+    private let reviewLogProvider: ReviewLogProvider?
 
-    public init(fsrs: FsrsAlgorithm = FsrsAlgorithm()) {
-        self.fsrs = fsrs
+    public var fsrs: FsrsAlgorithm {
+        lock.withLock { currentFsrs }
+    }
+
+    public init(
+        fsrs: FsrsAlgorithm = FsrsAlgorithm(),
+        reviewLogProvider: ReviewLogProvider? = nil
+    ) {
+        let clampedRetention = Self.clampRetention(fsrs.desiredRetention)
+        let normalizedFsrs = abs(clampedRetention - fsrs.desiredRetention) < 0.0001
+            ? fsrs
+            : FsrsAlgorithm(parameters: fsrs.parameters, desiredRetention: clampedRetention)
+        self.currentParameters = normalizedFsrs.parameters
+        self.currentRetention = clampedRetention
+        self.currentFsrs = normalizedFsrs
         self.retentionOverride = nil
         self.readRetentionFromDefaults = false
+        self.reviewLogProvider = reviewLogProvider
+        scheduleInitialOptimization()
     }
 
     public convenience init(
         parameters: [Double] = FsrsAlgorithm.defaultParameters,
-        desiredRetention: Double = 0.9
+        desiredRetention: Double = 0.9,
+        reviewLogProvider: ReviewLogProvider? = nil
     ) {
-        let algo = FsrsAlgorithm(parameters: parameters, desiredRetention: desiredRetention)
-        self.init(fsrs: algo)
+        let clampedRetention = Self.clampRetention(desiredRetention)
+        let algo = FsrsAlgorithm(parameters: parameters, desiredRetention: clampedRetention)
+        self.init(fsrs: algo, reviewLogProvider: reviewLogProvider)
     }
 
     /// 绑定用户设置中动态变化的目标保留率（若传入显式保留率则优先使用显式值）
     public init(
         parameters: [Double] = FsrsAlgorithm.defaultParameters,
         desiredRetention: Double? = nil,
-        readRetentionFromDefaults: Bool
+        readRetentionFromDefaults: Bool,
+        reviewLogProvider: ReviewLogProvider? = nil
     ) {
-        let initialRetention = desiredRetention ?? 0.9
-        self.fsrs = FsrsAlgorithm(parameters: parameters, desiredRetention: initialRetention)
-        self.retentionOverride = desiredRetention
+        let clampedRetention = Self.clampRetention(desiredRetention ?? 0.9)
+        self.currentParameters = parameters
+        self.currentRetention = clampedRetention
+        self.currentFsrs = FsrsAlgorithm(parameters: parameters, desiredRetention: clampedRetention)
+        self.retentionOverride = desiredRetention.map(Self.clampRetention)
         self.readRetentionFromDefaults = readRetentionFromDefaults
+        self.reviewLogProvider = reviewLogProvider
+        scheduleInitialOptimization()
     }
 
-    /// 获取当前生效的 FSRS 实例（动态同步用户配置的目标保留率）
+    private static func clampRetention(_ retention: Double) -> Double {
+        min(max(retention, minRetention), maxRetention)
+    }
+
+    private func scheduleInitialOptimization() {
+        guard reviewLogProvider != nil else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            await self?.tryOptimize()
+        }
+    }
+
+    private func tryOptimize() async {
+        guard let provider = reviewLogProvider else { return }
+        let shouldStart = lock.withLock { () -> Bool in
+            if optimizing { return false }
+            optimizing = true
+            return true
+        }
+        guard shouldStart else { return }
+        defer {
+            lock.withLock { optimizing = false }
+        }
+
+        do {
+            let logs = try await provider(Self.optimizationLogLimit)
+            if let optimized = FsrsParameterOptimizer.optimize(logs: logs) {
+                lock.withLock {
+                    currentParameters = optimized.parameters
+                    currentFsrs = FsrsAlgorithm(
+                        parameters: optimized.parameters,
+                        desiredRetention: currentRetention
+                    )
+                }
+            }
+        } catch {
+            // 保持当前参数，不影响主流程
+        }
+    }
+
+    public func notifyReviewCompleted() {
+        guard reviewLogProvider != nil else { return }
+        let shouldTrigger = lock.withLock { () -> Bool in
+            reviewsSinceLastOptimization += 1
+            if reviewsSinceLastOptimization >= Self.reOptimizeThreshold && !optimizing {
+                reviewsSinceLastOptimization = 0
+                return true
+            }
+            return false
+        }
+        if shouldTrigger {
+            Task.detached(priority: .utility) { [weak self] in
+                await self?.tryOptimize()
+            }
+        }
+    }
+
+    /// 获取当前生效的 FSRS 实例（动态同步目标保留率与已优化参数）
     private func activeFsrs() -> FsrsAlgorithm {
         if let overrideVal = retentionOverride {
-            let clamped = min(max(overrideVal, 0.70), 0.99)
-            if abs(clamped - fsrs.desiredRetention) < 0.0001 {
-                return fsrs
+            let clamped = Self.clampRetention(overrideVal)
+            return lock.withLock {
+                if abs(clamped - currentFsrs.desiredRetention) < 0.0001 {
+                    return currentFsrs
+                }
+                let updated = FsrsAlgorithm(parameters: currentParameters, desiredRetention: clamped)
+                currentRetention = clamped
+                currentFsrs = updated
+                return updated
             }
-            return FsrsAlgorithm(parameters: fsrs.parameters, desiredRetention: clamped)
         }
         guard readRetentionFromDefaults else {
-            return fsrs
+            return lock.withLock { currentFsrs }
         }
         let defaults = UserDefaults.standard
         guard defaults.object(forKey: "settings_fsrs_target_retention") != nil else {
-            return fsrs
+            return lock.withLock { currentFsrs }
         }
         let configured = defaults.double(forKey: "settings_fsrs_target_retention")
-        let clamped = min(max(configured, 0.70), 0.99)
-        if abs(clamped - fsrs.desiredRetention) < 0.0001 {
-            return fsrs
+        let clamped = Self.clampRetention(configured)
+        return lock.withLock {
+            if abs(clamped - currentFsrs.desiredRetention) < 0.0001 {
+                return currentFsrs
+            }
+            let updated = FsrsAlgorithm(parameters: currentParameters, desiredRetention: clamped)
+            currentRetention = clamped
+            currentFsrs = updated
+            return updated
         }
-        return FsrsAlgorithm(parameters: fsrs.parameters, desiredRetention: clamped)
     }
 
     // MARK: - 评分映射
@@ -87,11 +189,7 @@ public final class SrsCalculatorImpl: SrsCalculatorProtocol, Sendable {
     // MARK: - 种子构建
 
     private func buildFuzzSeed(itemId: Int, today: Int, repetitions: Int) -> Int64 {
-        let uItemId = UInt64(truncatingIfNeeded: itemId)
-        let uToday = UInt64(truncatingIfNeeded: today)
-        let uReps = UInt64(truncatingIfNeeded: repetitions)
-        let seed = (uItemId &* 1103515245) ^ (uToday << 8) ^ uReps
-        return Int64(bitPattern: seed)
+        (Int64(itemId) << 32) ^ (Int64(today) << 8) ^ Int64(repetitions)
     }
 
     // MARK: - 核心计算

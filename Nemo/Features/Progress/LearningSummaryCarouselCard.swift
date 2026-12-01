@@ -63,16 +63,16 @@ public struct LearningSummaryCarouselCard: View {
     ///   - totalStudyDays: 历史累计学习天数
     ///   - weekStudyDays: 本周内已完成学习的天数
     public init(
-        progress: Double = 0.65,
-        masteredCount: Int = 780,
-        totalWords: Int = 1200,
-        todayLearned: Int = 20,
-        dailyGoal: Int = 20,
-        unmasteredCount: Int = 420,
-        studyStreak: Int = 12,
-        dueCount: Int = 14,
-        totalStudyDays: Int = 45,
-        weekStudyDays: Int = 6
+        progress: Double = 0.0,
+        masteredCount: Int = 0,
+        totalWords: Int = 0,
+        todayLearned: Int = 0,
+        dailyGoal: Int = LearningPreferencesConfig.Defaults.dailyWordGoal,
+        unmasteredCount: Int = 0,
+        studyStreak: Int = 0,
+        dueCount: Int = 0,
+        totalStudyDays: Int = 0,
+        weekStudyDays: Int = 0
     ) {
         self.progress = progress
         self.masteredCount = masteredCount
@@ -84,6 +84,11 @@ public struct LearningSummaryCarouselCard: View {
         self.dueCount = dueCount
         self.totalStudyDays = totalStudyDays
         self.weekStudyDays = weekStudyDays
+    }
+
+    private var todayProgressFraction: Double {
+        guard dailyGoal > 0 else { return 0.0 }
+        return min(max(Double(todayLearned) / Double(dailyGoal), 0.0), 1.0)
     }
 
     private var todayProgress: Int {
@@ -246,7 +251,7 @@ public struct LearningSummaryCarouselCard: View {
     private func visualHint(type: BentoVisualType) -> some View {
         switch type {
         case .progress:
-            ProgressView(value: 0.7)
+            ProgressView(value: todayProgressFraction)
                 .progressViewStyle(.linear)
                 .tint(.white)
                 .background(Color.white.opacity(0.24))
@@ -258,7 +263,7 @@ public struct LearningSummaryCarouselCard: View {
             HStack(spacing: 4) {
                 ForEach(0..<7, id: \.self) { index in
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
-                        .fill(index < 5 ? Color.white.opacity(0.95) : Color.white.opacity(0.25))
+                        .fill(index < min(max(weekStudyDays, 0), 7) ? Color.white.opacity(0.95) : Color.white.opacity(0.25))
                         .frame(width: 6, height: 6)
                 }
             }

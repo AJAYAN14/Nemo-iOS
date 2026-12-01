@@ -417,6 +417,156 @@ public final class FsrsAlgorithmTestSuite: Sendable {
             }
         }
     }
+
+    /// 13. Fuzz 种子公式应严格为 (itemId << 32) ^ (today << 8) ^ repetitions
+    public func testFuzzSeedAlignment() throws {
+        let baseAlgo = FsrsAlgorithm()
+        let itemIds = [1, 42, 1024, 99999]
+        let today = 20100
+
+        for id in itemIds {
+            let item = createItemWithRepetition(
+                repetitionCount: 4,
+                stability: 25.0,
+                difficulty: 5.0,
+                interval: 25,
+                nextReviewDate: today,
+                lastReviewedDate: today - 25
+            )
+            let result = calculator.calculate(item: item, quality: 4, today: today, itemId: id)
+
+            let currentState = MemoryState(stability: item.stability, difficulty: item.difficulty)
+            let stateHard = baseAlgo.step(currentState: currentState, rating: .hard, elapsedDays: 25.0)
+            let stateGood = baseAlgo.step(currentState: currentState, rating: .good, elapsedDays: 25.0)
+            let stateEasy = baseAlgo.step(currentState: currentState, rating: .easy, elapsedDays: 25.0)
+            let rawGood = baseAlgo.nextIntervalDays(stability: stateGood.stability)
+            let expectedSeed = (Int64(id) << 32) ^ (Int64(today) << 8) ^ Int64(5)
+            let expectedInterval = baseAlgo.fuzzIntervalDays(baseInterval: rawGood, seed: expectedSeed)
+
+            _ = stateHard
+            _ = stateEasy
+            guard result.interval == expectedInterval else {
+                throw TestError("itemId=\(id) 期望 Fuzz 后间隔为 \(expectedInterval)，实际: \(result.interval)")
+            }
+        }
+    }
+
+    /// 14. 目标保留率在计算器层应钳位至 [0.70, 0.97]
+    public func testRetentionClampedAt097() throws {
+        let calc097 = SrsCalculatorImpl(desiredRetention: 0.97)
+        let calc099 = SrsCalculatorImpl(desiredRetention: 0.99)
+
+        let item = createItemWithRepetition(
+            repetitionCount: 4,
+            stability: 30.0,
+            difficulty: 5.0,
+            interval: 30,
+            nextReviewDate: 20100,
+            lastReviewedDate: 20070
+        )
+
+        let r97 = calc097.calculate(item: item, quality: 4, today: 20100, itemId: 7)
+        let r99 = calc099.calculate(item: item, quality: 4, today: 20100, itemId: 7)
+
+        guard r97.interval == r99.interval else {
+            throw TestError("desiredRetention=0.99 应被钳位至 0.97，实际间隔 r97=\(r97.interval), r99=\(r99.interval)")
+        }
+    }
+
+    /// 15. 个性化参数优化器：日志不足返回 nil，日志充足微调并遵守硬性边界
+    public func testParameterOptimizerTuningAndBounds() throws {
+        let smallLogs = (0..<100).map { _ in FsrsReviewLogSample(rating: 4) }
+        guard FsrsParameterOptimizer.optimize(logs: smallLogs) == nil else {
+            throw TestError("样本不足 400 条时应返回 nil")
+        }
+
+        let logs = (0..<500).map { index -> FsrsReviewLogSample in
+            if index % 5 == 0 {
+                return FsrsReviewLogSample(rating: 2)
+            } else if index % 3 == 0 {
+                return FsrsReviewLogSample(rating: 3)
+            } else {
+                return FsrsReviewLogSample(rating: 4)
+            }
+        }
+
+        guard let tuned = FsrsParameterOptimizer.optimize(logs: logs) else {
+            throw TestError("样本充足(500条)时应返回优化结果")
+        }
+        guard tuned.parameters.count == FsrsAlgorithm.defaultParameters.count else {
+            throw TestError("优化后参数长度应为 21，实际: \(tuned.parameters.count)")
+        }
+        guard tuned.sampleSize == 500 else {
+            throw TestError("sampleSize 期望 500，实际: \(tuned.sampleSize)")
+        }
+        guard tuned.parameters[0] >= 0.05 && tuned.parameters[2] >= 0.5 &&
+              tuned.parameters[6] >= 1.0 && tuned.parameters[9] >= 0.05 &&
+              tuned.parameters[11] >= 0.5 && tuned.parameters[16] >= 1.1 else {
+            throw TestError("优化后参数触犯硬性边界保护")
+        }
+        guard abs(tuned.parameters[11] - FsrsAlgorithm.defaultParameters[11]) > 0.0001 else {
+            throw TestError("高 Again 率下参数 w[11] 应发生预期微调")
+        }
+    }
+
+    /// 16. notifyReviewCompleted 累计 200 次复习应触发参数重优化
+    public func testNotifyReviewCompletedTriggersReoptimization() throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls = 0
+            func increment() -> Int {
+                lock.withLock {
+                    calls += 1
+                    return calls
+                }
+            }
+            func value() -> Int {
+                lock.withLock { calls }
+            }
+        }
+
+        let counter = Counter()
+        let calc = SrsCalculatorImpl(
+            desiredRetention: 0.9,
+            reviewLogProvider: { _ in
+                let callIndex = counter.increment()
+                if callIndex == 1 {
+                    return []
+                }
+                return (0..<450).map { i in
+                    FsrsReviewLogSample(rating: i % 2 == 0 ? 1 : 4)
+                }
+            }
+        )
+
+        // 等待初始化异步优化完成
+        let initDeadline = Date().addingTimeInterval(2.0)
+        while counter.value() < 1 && Date() < initDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        guard counter.value() == 1 else {
+            throw TestError("初始化应触发 1 次日志拉取，实际: \(counter.value())")
+        }
+        guard calc.fsrs.parameters == FsrsAlgorithm.defaultParameters else {
+            throw TestError("首次日志为空时应保持默认参数")
+        }
+
+        for _ in 0..<200 {
+            calc.notifyReviewCompleted()
+        }
+
+        let reoptDeadline = Date().addingTimeInterval(2.0)
+        while calc.fsrs.parameters == FsrsAlgorithm.defaultParameters && Date() < reoptDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
+        guard counter.value() >= 2 else {
+            throw TestError("累计 200 次复习后应触发重优化，实际调用次数: \(counter.value())")
+        }
+        guard calc.fsrs.parameters != FsrsAlgorithm.defaultParameters else {
+            throw TestError("重优化完成后生效参数应已更新")
+        }
+    }
 }
 
 public struct TestError: LocalizedError {
@@ -483,6 +633,22 @@ public final class FsrsAlgorithmTests: XCTestCase {
     public func testDefensiveBoundsAgainstIllegalInputs() throws {
         try suite.testDefensiveBoundsAgainstIllegalInputs()
     }
+
+    public func testFuzzSeedAlignment() throws {
+        try suite.testFuzzSeedAlignment()
+    }
+
+    public func testRetentionClampedAt097() throws {
+        try suite.testRetentionClampedAt097()
+    }
+
+    public func testParameterOptimizerTuningAndBounds() throws {
+        try suite.testParameterOptimizerTuningAndBounds()
+    }
+
+    public func testNotifyReviewCompletedTriggersReoptimization() throws {
+        try suite.testNotifyReviewCompletedTriggersReoptimization()
+    }
 }
 #endif
 
@@ -492,7 +658,7 @@ public final class FsrsAlgorithmTests: XCTestCase {
 public struct FsrsAlgorithmTestsRunner {
     public static func main() {
         print("========================================")
-        print("  FSRS 6 记忆算法全量 12 项单元测试套件")
+        print("  FSRS 6 记忆算法全量 16 项单元测试套件")
         print("========================================")
 
         let suite = FsrsAlgorithmTestSuite()
@@ -511,7 +677,11 @@ public struct FsrsAlgorithmTestsRunner {
             ("复习阶段 困难间隔必须小于等于良好间隔且良好必须小于等于简单", { try suite.testMonotonicityGuarantee() }),
             ("大规模随机卡片与时间序列下 复习间隔必须恒保持单调递增性", { try suite.testMonotonicityUnderExtensiveGrid() }),
             ("Fuzz 确定性与边界断言", { try suite.testFuzzDeterminismAndBounds() }),
-            ("非法与极端输入防御断言（防负数间隔与防NaN穿透）", { try suite.testDefensiveBoundsAgainstIllegalInputs() })
+            ("非法与极端输入防御断言（防负数间隔与防NaN穿透）", { try suite.testDefensiveBoundsAgainstIllegalInputs() }),
+            ("Fuzz 种子公式跨端对齐断言", { try suite.testFuzzSeedAlignment() }),
+            ("目标保留率上限 0.97 钳位对齐断言", { try suite.testRetentionClampedAt097() }),
+            ("个性化参数微调器边界与微调断言", { try suite.testParameterOptimizerTuningAndBounds() }),
+            ("notifyReviewCompleted 周期性重优化触发断言", { try suite.testNotifyReviewCompletedTriggersReoptimization() })
         ]
 
         for (index, (name, testBlock)) in tests.enumerated() {
@@ -529,7 +699,7 @@ public struct FsrsAlgorithmTestsRunner {
         print("----------------------------------------")
         print("测试结果: 总数 \(tests.count), 通过: \(passedCount), 失败: \(failedCount)")
         if failedCount == 0 {
-            print("🎉 全部 12 项算法单测 100% 绿灯通过！")
+            print("🎉 全部 \(tests.count) 项算法单测 100% 绿灯通过！")
             exit(0)
         } else {
             print("💥 存在未通过单测，请检查算法实现！")

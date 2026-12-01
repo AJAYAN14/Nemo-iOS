@@ -5,6 +5,7 @@ import SwiftUI
 @Observable
 final class WordListStore {
     var allWords: [Word] = []
+    var learnedWordIds: Set<Int> = []
     var selectedLevel: JLPTLevel = .all
     var selectedFilter: StudyFilter = .all
     var searchText: String = ""
@@ -22,33 +23,56 @@ final class WordListStore {
         }
     }
 
+    private var statusAndQueryMatchedWords: [Word] {
+        allWords.filter { word in
+            let matchFilter: Bool
+            switch selectedFilter {
+            case .all:
+                matchFilter = true
+            case .learned:
+                matchFilter = learnedWordIds.contains(word.id)
+            case .unlearned:
+                matchFilter = !learnedWordIds.contains(word.id)
+            }
+            return matchFilter && word.matches(query: searchText)
+        }
+    }
+
+    var filteredTotalCount: Int {
+        statusAndQueryMatchedWords.count
+    }
+
     /// 各等级统计字典
     var countsByLevel: [JLPTLevel: Int] {
+        let base = statusAndQueryMatchedWords
         var dict: [JLPTLevel: Int] = [:]
         for level in [JLPTLevel.n1, .n2, .n3, .n4, .n5] {
-            dict[level] = allWords.filter { $0.level.uppercased() == level.rawValue }.count
+            dict[level] = base.filter { $0.level.uppercased() == level.rawValue }.count
         }
         return dict
     }
 
-    /// 根据当前所选等级与搜索词过滤后的单词列表
+    /// 根据当前所选学习状态、等级与搜索词过滤后的单词列表
     var filteredWords: [Word] {
-        allWords.filter { word in
-            let matchLevel: Bool
+        statusAndQueryMatchedWords.filter { word in
             if selectedLevel == .all {
-                matchLevel = true
-            } else {
-                matchLevel = word.level.uppercased() == selectedLevel.rawValue
+                return true
             }
-            let matchQuery = word.matches(query: searchText)
-            return matchLevel && matchQuery
+            return word.level.uppercased() == selectedLevel.rawValue
         }
+    }
+
+    /// 同步读取本地持久化学习进度，刷新已掌握词条 ID 集合
+    func reloadStudyStates() async {
+        let states = (try? await LearningLocalStorage.shared.getAllStudyStates()) ?? [:]
+        self.learnedWordIds = Set(states.values.filter { $0.repetitionCount > 0 }.map(\.wordId))
     }
 
     /// 初始化载入：优先读取本地离线沙盒，若无数据则自动触发云端拉取
     func loadInitialData() async {
+        await reloadStudyStates()
         do {
-            let cached = try await DictionaryLocalStorage.shared.loadWords()
+            let cached = try await DictionaryLocalStorage.shared.loadWords().filter { !$0.isDelisted }
             if !cached.isEmpty {
                 self.allWords = cached
                 self.isLoading = false
@@ -76,8 +100,9 @@ final class WordListStore {
 
             if !remoteWords.isEmpty {
                 try await DictionaryLocalStorage.shared.saveWords(remoteWords)
-                self.allWords = remoteWords
+                self.allWords = remoteWords.filter { !$0.isDelisted }
             }
+            await reloadStudyStates()
             self.isLoading = false
             self.isSyncing = false
             self.syncStatusText = nil
@@ -179,9 +204,9 @@ public struct WordListView: View {
                             withAnimation { store.selectedLevel = .all }
                         } label: {
                             if store.selectedLevel == .all {
-                                Label("全部级别 (\(store.allWords.count) 词)", systemImage: "checkmark")
+                                Label("全部级别 (\(store.filteredTotalCount) 词)", systemImage: "checkmark")
                             } else {
-                                Text("全部级别 (\(store.allWords.count) 词)")
+                                Text("全部级别 (\(store.filteredTotalCount) 词)")
                             }
                         }
 
@@ -219,6 +244,12 @@ public struct WordListView: View {
         }
         .task {
             await store.loadInitialData()
+        }
+        .onAppear {
+            Task { await store.reloadStudyStates() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NemoLearningSessionDidFinish"))) { _ in
+            Task { await store.reloadStudyStates() }
         }
     }
 
@@ -300,7 +331,7 @@ public struct WordListView: View {
                 .font(.callout.weight(.semibold))
                 .buttonStyle(.borderedProminent)
             } else {
-                Text("暂无 \(store.selectedLevel.title) 级别的单词")
+                Text(store.selectedFilter == .all ? "暂无 \(store.selectedLevel.title) 级别的单词" : "当前筛选条件下暂无\(store.selectedFilter.title)单词")
                     .font(.body)
                     .foregroundStyle(.secondary)
             }

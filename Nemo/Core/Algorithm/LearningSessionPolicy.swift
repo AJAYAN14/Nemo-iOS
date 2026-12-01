@@ -106,10 +106,11 @@ public struct LearningSessionPolicy: Sendable {
         completedNewToday: Int,
         todayReviewedCount: Int,
         settings: MemoryAlgorithmSettings,
-        today: Int
+        today: Int,
+        learningItems: [Due] = []
     ) -> SessionPlan<Due, New> {
         let partition = partitionOverdueItems(dueStates, today: today)
-        let activeDueItems = partition.activeItems
+        let activeDueItems = learningItems + partition.activeItems
         let activeDueCount = activeDueItems.count
 
         let effectiveBatchSize = min(max(settings.sessionBatchSize, 5), 100)

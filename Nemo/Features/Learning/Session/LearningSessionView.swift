@@ -4,6 +4,7 @@
 //
 
 import SwiftUI
+import UIKit
 
 /// 学习会话主全屏二级视图
 public struct LearningSessionView: View {
@@ -31,6 +32,16 @@ public struct LearningSessionView: View {
 
     private var hasActiveItem: Bool {
         store.currentWord != nil || store.currentGrammar != nil
+    }
+
+    @MainActor
+    private var deviceBottomSafeAreaInset: CGFloat {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+        let windowInset = (windows.first(where: { $0.isKeyWindow }) ?? windows.first)?
+            .safeAreaInsets.bottom ?? 0
+        return windowInset > 0 ? windowInset + 4 : 12
     }
 
     public var body: some View {
@@ -165,7 +176,7 @@ public struct LearningSessionView: View {
                                 store.submitRating(quality)
                             }
                         )
-                        .padding(.bottom, 8)
+                        .padding(.bottom, deviceBottomSafeAreaInset)
                         .background(
                             LinearGradient(
                                 colors: [
@@ -176,10 +187,10 @@ public struct LearningSessionView: View {
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
-                            .ignoresSafeArea(edges: .bottom)
                         )
                     }
                 }
+                .ignoresSafeArea(.container, edges: .bottom)
             }
 
             // 顶部通知横幅
@@ -972,7 +983,7 @@ struct RatingGuideSheet: View {
                         title: "暂停此卡片 (Suspend)",
                         icon: "trash",
                         color: .orange,
-                        description: "彻底暂停该卡片，移出所有日常学习与复习队列，直到在词库管理中重新激活。"
+                        description: "彻底暂停该卡片，移出所有日常学习与复习队列，可在「进度 → 复学清单」中恢复。"
                     )
                 }
             }

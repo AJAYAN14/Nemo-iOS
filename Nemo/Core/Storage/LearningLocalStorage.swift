@@ -760,6 +760,56 @@ public actor LearningLocalStorage {
         return dailyModeStatsCache["\(day)_\(modeKey)"]
     }
 
+    // MARK: - 备份恢复批量读写
+
+    /// 智能合并并持久化词库学习状态、语法学习状态与每日打卡记录
+    public func mergeStudyData(
+        wordStates: [WordStudyState],
+        grammarStates: [GrammarStudyState],
+        records: [StudyDailyRecord]
+    ) async throws {
+        loadIfNeeded()
+        for state in wordStates {
+            statesCache[state.wordId] = state
+        }
+        for state in grammarStates {
+            grammarStatesCache[state.grammarId] = state
+        }
+        for record in records {
+            recordsCache[record.date] = record
+        }
+        try persistStatesToDisk()
+        try persistGrammarStatesToDisk()
+        try persistRecordsToDisk()
+    }
+
+    /// 全量替换词库学习状态、语法学习状态与每日打卡记录（不清理基础词库）
+    public func replaceAllStudyData(
+        wordStates: [WordStudyState],
+        grammarStates: [GrammarStudyState],
+        records: [StudyDailyRecord]
+    ) async throws {
+        loadIfNeeded()
+        statesCache.removeAll()
+        for state in wordStates {
+            statesCache[state.wordId] = state
+        }
+
+        grammarStatesCache.removeAll()
+        for state in grammarStates {
+            grammarStatesCache[state.grammarId] = state
+        }
+
+        recordsCache.removeAll()
+        for record in records {
+            recordsCache[record.date] = record
+        }
+
+        try persistStatesToDisk()
+        try persistGrammarStatesToDisk()
+        try persistRecordsToDisk()
+    }
+
     // MARK: - 清理与重置
 
     /// 清空所有内存缓存及磁盘持久化文件

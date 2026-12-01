@@ -148,13 +148,15 @@ public struct ProgressHomeView: View {
 
             NemoCard(cornerRadius: 20, padding: 8) {
                 VStack(spacing: 0) {
-                    dashboardItemRow(
+                    dashboardNavigationRow(
                         icon: "chart.bar.xaxis",
                         tint: .red,
                         title: "今日统计",
                         subtitle: "今日学习词汇与语法概览",
                         showDivider: true
-                    )
+                    ) {
+                        TodayStatisticsView()
+                    }
 
                     dashboardNavigationRow(
                         icon: "clock.arrow.circlepath",
@@ -163,17 +165,19 @@ public struct ProgressHomeView: View {
                         subtitle: "查看历史学习趋势与记录",
                         showDivider: true
                     ) {
-                        ActivityHeatmapView()
-                            .toolbar(.hidden, for: .tabBar)
+                        HistoricalStatisticsView()
                     }
 
-                    dashboardItemRow(
+                    dashboardNavigationRow(
                         icon: "waveform.path.ecg",
                         tint: .green,
                         title: "遗忘曲线",
                         subtitle: "查看艾宾浩斯记忆模型分析",
                         showDivider: true
-                    )
+                    ) {
+                        ForgettingCurveView()
+                            .toolbar(.hidden, for: .tabBar)
+                    }
 
                     dashboardNavigationRow(
                         icon: "calendar",
@@ -182,7 +186,7 @@ public struct ProgressHomeView: View {
                         subtitle: "按月查看每日学习轨迹",
                         showDivider: false
                     ) {
-                        ActivityHeatmapView()
+                        LearningCalendarView()
                             .toolbar(.hidden, for: .tabBar)
                     }
                 }
@@ -259,8 +263,8 @@ public struct ProgressHomeView: View {
                     dashboardNavigationRow(
                         icon: "flame.circle.fill",
                         tint: .red,
-                        title: "难点攻坚",
-                        subtitle: "针对易错与记忆顽疾项突破",
+                        title: "复学清单",
+                        subtitle: "难点项召回与复习",
                         showDivider: false
                     ) {
                         LeechManagementView()

@@ -1,18 +1,14 @@
-//
-//  AccountManagementView.swift
-//  Nemo
-//
-
 import SwiftUI
 
 /// 账户管理与安全设置主视图
 ///
-/// 遵循 Apple 原生 HIG，提供个人信息维护、邮箱变更、密码重置、高危注销及单用户核清理登出能力。
+/// 提供个人资料展示、头像更换、用户名与邮箱修改、密码重置、注销账户及安全退出登录能力。
 public struct AccountManagementView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AuthStore.self) private var authStore
 
-    // 各种弹窗抽屉状态
+    private let isModalMode: Bool
+
     @State private var isAvatarPickerSheetPresented: Bool = false
     @State private var isUpdateUsernameSheetPresented: Bool = false
     @State private var isUpdateEmailSheetPresented: Bool = false
@@ -20,182 +16,55 @@ public struct AccountManagementView: View {
     @State private var isDeleteAccountSheetPresented: Bool = false
     @State private var isLogoutAlertPresented: Bool = false
 
-    public init() {}
+    @State private var toastMessage: String? = nil
+    @State private var toastStyle: NemoToastStyle = .success
+    @State private var toastTask: Task<Void, Never>? = nil
+
+    /// 初始化账户管理主视图
+    /// - Parameter isModalMode: 是否以居中模态弹窗形式展示（适用于平板端快捷入口），默认值为 `false`
+    public init(isModalMode: Bool = false) {
+        self.isModalMode = isModalMode
+    }
 
     private var currentUser: User? {
         authStore.currentUser
     }
 
+    private var hasAnySheetPresented: Bool {
+        isAvatarPickerSheetPresented
+            || isUpdateUsernameSheetPresented
+            || isUpdateEmailSheetPresented
+            || isResetPasswordSheetPresented
+            || isDeleteAccountSheetPresented
+    }
+
     public var body: some View {
-        List {
-            // MARK: - 头部个人资料大卡片
-            Section {
-                VStack(spacing: 16) {
-                    NemoAvatarView(
-                        avatarUrl: currentUser?.avatarUrl,
-                        size: 80,
-                        showEditBadge: true,
-                        onEditTap: {
-                            isAvatarPickerSheetPresented = true
-                        }
-                    )
-
-                    VStack(spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(currentUser?.username ?? "Nemo 用户")
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-
-                            if currentUser?.hasGoogleLinked == true {
-                                Image(systemName: "checkmark.seal.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.blue)
+        Group {
+            if isModalMode {
+                NavigationStack {
+                    mainListContent
+                        .navigationTitle(currentUser?.email ?? "未登录")
+                        .nemoInlinePageTitle()
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                NemoSheetCloseButton {
+                                    dismiss()
+                                }
                             }
                         }
-
-                        if let email = currentUser?.email, !email.isEmpty {
-                            Text(email)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-
-                        if currentUser?.hasGoogleLinked == true {
-                            HStack(spacing: 4) {
-                                Image(systemName: "g.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                Text("已绑定 Google 账号")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.top, 2)
-                        }
+                }
+                .nemoModalPresentation(.form)
+                .nemoSheetSurface()
+            } else {
+                mainListContent
+                    .navigationTitle("账户管理")
+                    .nemoInlinePageTitle()
+                    .background {
+                        NemoTabBarFollowsThePush()
                     }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .listRowBackground(Color(uiColor: .secondarySystemGroupedBackground))
-            }
-
-            // MARK: - 分组 1: 个人信息
-            Section {
-                Button {
-                    isUpdateUsernameSheetPresented = true
-                } label: {
-                    HStack {
-                        Label("修改用户名", systemImage: "person.text.rectangle")
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text(currentUser?.username ?? "")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.bold())
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                // 纯 Google 登录用户根据规格隐藏修改邮箱项
-                if !(currentUser?.isOnlyGoogleIdentity ?? false) {
-                    Button {
-                        isUpdateEmailSheetPresented = true
-                    } label: {
-                        HStack {
-                            Label("修改邮箱", systemImage: "envelope")
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Text(currentUser?.email ?? "")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.caption.bold())
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                }
-            } header: {
-                NemoSectionHeader("个人信息")
-            } footer: {
-                if currentUser?.isOnlyGoogleIdentity == true {
-                    Text("当前账户由 Google Provider 托管，暂不支持直接修改绑定邮箱。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            // MARK: - 分组 2: 安全设置
-            Section {
-                Button {
-                    isResetPasswordSheetPresented = true
-                } label: {
-                    HStack {
-                        Label("重置密码", systemImage: "lock.rotation")
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.bold())
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-            } header: {
-                NemoSectionHeader("安全设置")
-            } footer: {
-                Text("建议定期更新密码以保障您的学习与进度资产安全。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            // MARK: - 分组 3: 危险区域
-            Section {
-                Button(role: .destructive) {
-                    isDeleteAccountSheetPresented = true
-                } label: {
-                    HStack {
-                        Label("注销账户", systemImage: "xmark.shield.fill")
-                            .foregroundStyle(.red)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.bold())
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-            } header: {
-                NemoSectionHeader("危险区域")
-            } footer: {
-                Text("注销账户将永久级联清除您在云端的所有词库进度与学习历史，不可恢复。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            // MARK: - 底部独立操作: 退出登录
-            Section {
-                Button(role: .destructive) {
-                    isLogoutAlertPresented = true
-                } label: {
-                    HStack {
-                        Spacer()
-                        if authStore.isActionProcessing {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "rectangle.portrait.and.arrow.right")
-                            Text("退出登录")
-                                .bold()
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 4)
-                }
-                .disabled(authStore.isActionProcessing)
             }
         }
-        .listStyle(.insetGrouped)
-        .navigationTitle("账户管理")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
+        .nemoToast(message: toastMessage, style: toastStyle)
         .sheet(isPresented: $isAvatarPickerSheetPresented) {
             AccountAvatarPickerSheet()
         }
@@ -211,9 +80,9 @@ public struct AccountManagementView: View {
         .sheet(isPresented: $isDeleteAccountSheetPresented) {
             AccountDeleteConfirmationSheet()
         }
-        .alert("退出登录", isPresented: $isLogoutAlertPresented) {
+        .alert("即将清除数据", isPresented: $isLogoutAlertPresented) {
             Button("取消", role: .cancel) {}
-            Button("退出登录", role: .destructive) {
+            Button("直接退出", role: .destructive) {
                 Task {
                     let success = await authStore.logoutWithNuclearClear()
                     if success {
@@ -222,12 +91,257 @@ public struct AccountManagementView: View {
                 }
             }
         } message: {
-            Text("确定要退出当前账号吗？为了保障单用户隐私隔离，本地会话将被安全抹除。")
+            Text("退出登录将永久删除本机的学习进度和统计数据。此操作不可恢复。")
+        }
+        .onChange(of: authStore.operationSuccess) { _, newValue in
+            guard let message = newValue, !message.isEmpty else { return }
+            showToast(message, style: .success)
+            authStore.clearOperationMessages()
+        }
+        .onChange(of: authStore.operationError) { _, newValue in
+            guard !hasAnySheetPresented, let message = newValue, !message.isEmpty else { return }
+            showToast(message, style: .error)
+            authStore.clearOperationMessages()
         }
         .onChange(of: authStore.isLoggedIn) { _, isLoggedIn in
             if !isLoggedIn {
                 dismiss()
             }
+        }
+        .onDisappear {
+            toastTask?.cancel()
+        }
+    }
+
+    private var mainListContent: some View {
+        List {
+            // MARK: - 头部个人资料区
+            Section {
+                if isModalMode {
+                    modalProfileHeader
+                } else {
+                    standardProfileHeader
+                }
+            }
+
+            // MARK: - 个人信息
+            Section {
+                Button {
+                    isUpdateUsernameSheetPresented = true
+                } label: {
+                    accountRow(
+                        icon: "person.text.rectangle.fill",
+                        tint: .blue,
+                        title: "修改用户名",
+                        value: currentUser?.username
+                    )
+                }
+                .buttonStyle(.plain)
+
+                if currentUser?.isOnlyGoogleIdentity != true {
+                    Button {
+                        isUpdateEmailSheetPresented = true
+                    } label: {
+                        accountRow(
+                            icon: "envelope.fill",
+                            tint: .green,
+                            title: "修改邮箱",
+                            value: currentUser?.email
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            } header: {
+                NemoSectionHeader("个人信息")
+            } footer: {
+                if currentUser?.isOnlyGoogleIdentity == true {
+                    Text("当前账户由 Google 账号快捷登录托管，暂不支持修改绑定邮箱。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            // MARK: - 安全
+            Section {
+                Button {
+                    isResetPasswordSheetPresented = true
+                } label: {
+                    accountRow(
+                        icon: "lock.rotation",
+                        tint: .orange,
+                        title: "重置密码"
+                    )
+                }
+                .buttonStyle(.plain)
+            } header: {
+                NemoSectionHeader("安全")
+            }
+
+            // MARK: - 危险区域
+            Section {
+                Button(role: .destructive) {
+                    isDeleteAccountSheetPresented = true
+                } label: {
+                    accountRow(
+                        icon: "trash.fill",
+                        tint: .red,
+                        title: "注销账户",
+                        titleColor: .red
+                    )
+                }
+                .buttonStyle(.plain)
+            } header: {
+                NemoSectionHeader("危险区域")
+            } footer: {
+                Text("注销账户将永久清除云端学习进度、测试记录与个人资料，无法撤销。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            // MARK: - 退出登录
+            Section {
+                Button(role: .destructive) {
+                    isLogoutAlertPresented = true
+                } label: {
+                    HStack(spacing: 8) {
+                        if authStore.isActionProcessing {
+                            ProgressView()
+                                .tint(.white)
+                        } else {
+                            Text("退出登录")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                }
+                .nemoPrimaryActionButtonStyle()
+                .nemoCapsuleButtonBorderShape()
+                .tint(.red)
+                .disabled(authStore.isActionProcessing)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .nemoConfigurationFormSpacing()
+        .nemoTopAppBarEffect()
+    }
+
+    // MARK: - 头部视图排版
+
+    private var standardProfileHeader: some View {
+        HStack(spacing: 18) {
+            NemoAvatarView(
+                username: currentUser?.username ?? "用户",
+                avatarUrl: currentUser?.avatarUrl,
+                size: 80,
+                showEditBadge: true,
+                editBadgeSystemImage: "pencil"
+            ) {
+                isAvatarPickerSheetPresented = true
+            }
+            .accessibilityLabel("编辑头像")
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(currentUser?.username ?? "未登录")
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if currentUser?.isOnlyGoogleIdentity == true {
+                        GoogleIconView()
+                            .frame(width: 18, height: 18)
+                            .accessibilityLabel("Google 快捷登录账号")
+                    }
+                }
+
+                Text((currentUser?.email?.isEmpty == false ? currentUser?.email : nil) ?? "未登录")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 8)
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
+    }
+
+    private var modalProfileHeader: some View {
+        VStack(spacing: 12) {
+            NemoAvatarView(
+                username: currentUser?.username ?? "用户",
+                avatarUrl: currentUser?.avatarUrl,
+                size: 84,
+                showEditBadge: true,
+                editBadgeSystemImage: "camera.fill"
+            ) {
+                isAvatarPickerSheetPresented = true
+            }
+            .accessibilityLabel("编辑头像")
+
+            HStack(spacing: 6) {
+                Text(currentUser?.username ?? "用户")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if currentUser?.isOnlyGoogleIdentity == true {
+                    GoogleIconView()
+                        .frame(width: 18, height: 18)
+                        .accessibilityLabel("Google 快捷登录账号")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .listRowBackground(Color.clear)
+    }
+
+    @ViewBuilder
+    private func accountRow(
+        icon: String,
+        tint: Color,
+        title: String,
+        titleColor: Color = .primary,
+        value: String? = nil
+    ) -> some View {
+        HStack(spacing: 12) {
+            NemoSettingIcon(systemName: icon, tint: tint)
+
+            Text(title)
+                .font(.body)
+                .foregroundStyle(titleColor)
+
+            Spacer(minLength: 8)
+
+            if let value, !value.isEmpty {
+                Text(value)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+
+    private func showToast(_ message: String, style: NemoToastStyle) {
+        toastTask?.cancel()
+        toastStyle = style
+        toastMessage = message
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else { return }
+            toastMessage = nil
         }
     }
 }
@@ -239,6 +353,7 @@ public struct AccountManagementView: View {
                 id: "preview_user",
                 username: "佐藤健太郎",
                 email: "satou@nemo.jp",
+                avatarUrl: "preset:ocean",
                 hasGoogleLinked: true,
                 isOnlyGoogleIdentity: false
             ))))

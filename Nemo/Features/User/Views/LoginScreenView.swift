@@ -1,9 +1,15 @@
 import SwiftUI
 
-/// 登录与注册主视图（贴底两段式容器）
+/// 登录与注册主视图（贴底两段式容器，与 Android 端保持 100% 业务一致）
 public struct LoginScreenView: View {
+    private enum CaptchaPurpose: String, Identifiable {
+        case register
+        case login
+
+        var id: String { rawValue }
+    }
+
     @Environment(AuthStore.self) private var authStore
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
     // 表单输入绑定
@@ -15,10 +21,14 @@ public struct LoginScreenView: View {
     @State private var isPasswordVisible: Bool = false
     @State private var isConfirmPasswordVisible: Bool = false
 
-    // 校验与交互状态
+    // 校验、安全验证码与提示状态
     @State private var isFormAttempted: Bool = false
+    @State private var loginFailedAttempts: Int = 0
+    @State private var activeCaptchaPurpose: CaptchaPurpose?
+    @State private var isResetPasswordPresented: Bool = false
+
     @State private var toastMessage: String?
-    @State private var isToastPresented: Bool = false
+    @State private var toastStyle: NemoToastStyle = .info
 
     public init() {}
 
@@ -27,22 +37,9 @@ public struct LoginScreenView: View {
     }
 
     private var pageBackgroundColor: Color {
-        if isDark {
-            return Color(red: 0.051, green: 0.047, blue: 0.067) // #0D0C11
-        } else {
-            return Color(red: 0.969, green: 0.976, blue: 0.988) // #F7F9FC
-        }
+        isDark ? .nemoAuthBackgroundDark : .nemoAuthBackgroundLight
     }
 
-    private var backButtonBackground: Color {
-        isDark ? Color.white.opacity(0.10) : Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.08)
-    }
-
-    private var backButtonTint: Color {
-        isDark ? .white : Color(red: 0.06, green: 0.09, blue: 0.16)
-    }
-
-    // 表单校验计算
     private var emailError: Bool {
         isFormAttempted && (email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !email.contains("@"))
     }
@@ -55,42 +52,45 @@ public struct LoginScreenView: View {
         isFormAttempted && authStore.currentStage == .register && (registerConfirmPassword != password)
     }
 
+    private func targetWaveHeight(for screenHeight: CGFloat) -> CGFloat {
+        switch authStore.currentStage {
+        case .welcome:
+            return screenHeight * 0.70
+        case .login:
+            return max(360, screenHeight - 310)
+        case .register:
+            return max(300, screenHeight - 390)
+        }
+    }
+
     public var body: some View {
-        ZStack {
-            // 1. 全局底色
-            pageBackgroundColor
-                .ignoresSafeArea()
+        GeometryReader { outerProxy in
+            ZStack(alignment: .top) {
+                // 1. 全局底色
+                pageBackgroundColor
+                    .ignoresSafeArea()
 
-            // 2. 顶部装饰假名天幕波纹
-            VStack {
-                KanaWaveHeaderView()
-                    .frame(height: 320)
-                Spacer()
-            }
-            .ignoresSafeArea(edges: .top)
+                // 2. 顶部原生 Metal 假名流光天幕（随阶段平滑自适应高度）
+                KanaWaveHeaderView(fadeColor: pageBackgroundColor)
+                    .frame(height: targetWaveHeight(for: outerProxy.size.height))
+                    .frame(maxWidth: .infinity)
+                    .animation(.easeInOut(duration: 0.4), value: authStore.currentStage)
+                    .ignoresSafeArea(edges: .top)
 
-            // 3. 核心主内容区：统一贴底对齐（Bottom-Pinned）
-            GeometryReader { outerProxy in
+                // 3. 核心主内容区：统一贴底对齐（Bottom-Pinned）
                 ScrollView {
                     VStack(spacing: 0) {
-                        Spacer(minLength: 160)
+                        Spacer(minLength: 140)
 
-                        // 阶段切换容器
                         Group {
                             switch authStore.currentStage {
                             case .welcome:
                                 AuthWelcomeView(
                                     onNavigateToLogin: {
-                                        withAnimation(.easeInOut(duration: 0.3)) {
-                                            authStore.currentStage = .login
-                                            isFormAttempted = false
-                                        }
+                                        switchStage(to: .login)
                                     },
                                     onNavigateToRegister: {
-                                        withAnimation(.easeInOut(duration: 0.3)) {
-                                            authStore.currentStage = .register
-                                            isFormAttempted = false
-                                        }
+                                        switchStage(to: .register)
                                     }
                                 )
                                 .transition(.asymmetric(
@@ -106,14 +106,11 @@ public struct LoginScreenView: View {
                                     isLoading: authStore.isLoading,
                                     emailError: emailError,
                                     passwordError: passwordError,
-                                    onLogin: handleLogin,
+                                    onLogin: handleLoginTapped,
                                     onNavigateToRegister: {
-                                        withAnimation(.easeInOut(duration: 0.25)) {
-                                            authStore.currentStage = .register
-                                            isFormAttempted = false
-                                        }
+                                        switchStage(to: .register)
                                     },
-                                    onForgotPassword: handleForgotPassword,
+                                    onForgotPassword: handleForgotPasswordTapped,
                                     onGoogleLogin: handleGoogleAuth
                                 )
                                 .transition(.asymmetric(
@@ -133,12 +130,9 @@ public struct LoginScreenView: View {
                                     emailError: emailError,
                                     passwordError: passwordError,
                                     confirmPasswordError: confirmPasswordError,
-                                    onRegister: handleRegister,
+                                    onRegister: handleRegisterTapped,
                                     onNavigateToLogin: {
-                                        withAnimation(.easeInOut(duration: 0.25)) {
-                                            authStore.currentStage = .login
-                                            isFormAttempted = false
-                                        }
+                                        switchStage(to: .login)
                                     },
                                     onGoogleRegister: handleGoogleAuth
                                 )
@@ -152,97 +146,141 @@ public struct LoginScreenView: View {
                     .frame(maxWidth: .infinity, minHeight: outerProxy.size.height, alignment: .bottom)
                 }
                 .scrollDismissesKeyboard(.interactively)
-            }
 
-            // 4. 左上角返回按钮（非 WELCOME 阶段显示）
-            if authStore.currentStage != .welcome {
-                VStack {
+                // 4. 左上角返回按钮（非 welcome 阶段显示，48pt 磨砂液态玻璃圆形按钮）
+                if authStore.currentStage != .welcome {
                     HStack {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                authStore.currentStage = .welcome
-                                isFormAttempted = false
+                        NemoFrostedGlassButton(
+                            shape: Circle(),
+                            isEnabled: !authStore.isLoading,
+                            action: {
+                                switchStage(to: .welcome)
                             }
-                        } label: {
+                        ) {
                             Image(systemName: "chevron.left")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(backButtonTint)
-                                .frame(width: 44, height: 44)
-                                .background(backButtonBackground)
-                                .clipShape(Circle())
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 48, height: 48)
                         }
-                        .buttonStyle(NemoPressableButtonStyle())
                         .padding(.leading, 20)
                         .padding(.top, 10)
 
                         Spacer()
                     }
-                    Spacer()
+                    .transition(.opacity)
                 }
             }
-
-            // 5. 浮层轻量级提示 Toast
-            if isToastPresented, let message = toastMessage {
-                VStack {
-                    Spacer().frame(height: 50)
-                    Text(message)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
-                        .background(Color.black.opacity(0.85))
-                        .clipShape(Capsule())
-                        .shadow(radius: 8)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                    Spacer()
-                }
-                .zIndex(99)
+        }
+        .nemoToast(message: toastMessage, style: toastStyle)
+        .sheet(item: $activeCaptchaPurpose) { purpose in
+            switch purpose {
+            case .register:
+                AuthCaptchaSheet(
+                    title: "安全验证",
+                    description: "请计算图中算术式的结果，输入答案完成注册：",
+                    confirmText: "确认并注册",
+                    onSuccess: {
+                        performRegister()
+                    }
+                )
+                .nemoModalPresentation(.fitted)
+            case .login:
+                AuthCaptchaSheet(
+                    title: "安全验证",
+                    description: "密码错误次数过多，请计算图中算术式的结果后继续登录：",
+                    confirmText: "确认并登录",
+                    onSuccess: {
+                        performLogin()
+                    }
+                )
+                .nemoModalPresentation(.fitted)
             }
+        }
+        .sheet(
+            isPresented: $isResetPasswordPresented,
+            onDismiss: {
+                authStore.isPasswordResetInProgress = false
+            }
+        ) {
+            AccountResetPasswordSheet(initialEmail: email)
         }
         .onChange(of: authStore.isLoggedIn) { _, isLoggedIn in
             if isLoggedIn {
-                showToast("登录成功")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                    dismiss()
-                }
+                loginFailedAttempts = 0
             }
         }
         .onChange(of: authStore.errorMessage) { _, error in
-            if let error = error {
-                showToast(error)
+            if let error {
+                if authStore.currentStage == .login {
+                    loginFailedAttempts += 1
+                }
+                showToast(error, style: .error)
+                authStore.clearMessages()
+            }
+        }
+        .onChange(of: authStore.successMessage) { _, message in
+            if let message {
+                showToast(message, style: .success)
+                authStore.clearMessages()
             }
         }
     }
 
     // MARK: - 业务交互动作
 
-    private func handleLogin() {
+    private func switchStage(to nextStage: AuthStage) {
+        withAnimation(.easeInOut(duration: 0.28)) {
+            authStore.currentStage = nextStage
+            isFormAttempted = false
+            authStore.clearMessages()
+        }
+    }
+
+    private func handleLoginTapped() {
         isFormAttempted = true
-        guard !email.isEmpty, email.contains("@"), !password.isEmpty else {
-            showToast("请检查邮箱与密码")
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty, trimmedEmail.contains("@") else {
+            showToast("请输入有效的电子邮箱地址", style: .warning)
+            return
+        }
+        guard !password.isEmpty else {
+            showToast("请输入邮箱和密码", style: .warning)
             return
         }
 
+        if loginFailedAttempts >= 3 {
+            activeCaptchaPurpose = .login
+        } else {
+            performLogin()
+        }
+    }
+
+    private func performLogin() {
         Task {
             _ = await authStore.login(email: email, password: password)
         }
     }
 
-    private func handleRegister() {
+    private func handleRegisterTapped() {
         isFormAttempted = true
-        guard !email.isEmpty, email.contains("@") else {
-            showToast("请输入有效的电子邮箱地址")
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty, trimmedEmail.contains("@") else {
+            showToast("请输入有效的电子邮箱地址", style: .warning)
             return
         }
         guard password.count >= 8 else {
-            showToast("密码长度不能少于 8 位")
+            showToast("密码长度不能少于 8 位", style: .warning)
             return
         }
         guard registerConfirmPassword == password else {
-            showToast("两次输入的密码不一致")
+            showToast("两次输入的密码不一致", style: .warning)
             return
         }
 
+        activeCaptchaPurpose = .register
+    }
+
+    private func performRegister() {
         Task {
             _ = await authStore.register(username: registerUsername, email: email, password: password)
         }
@@ -254,18 +292,18 @@ public struct LoginScreenView: View {
         }
     }
 
-    private func handleForgotPassword() {
-        showToast("重置链接已准备就绪，请查阅邮箱")
+    private func handleForgotPasswordTapped() {
+        authStore.isPasswordResetInProgress = true
+        isResetPasswordPresented = true
     }
 
-    private func showToast(_ text: String) {
+    private func showToast(_ text: String, style: NemoToastStyle) {
+        toastStyle = style
         toastMessage = text
-        withAnimation(.spring()) {
-            isToastPresented = true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-            withAnimation(.easeInOut) {
-                isToastPresented = false
+        Task {
+            try? await Task.sleep(for: .milliseconds(2500))
+            if toastMessage == text {
+                toastMessage = nil
             }
         }
     }

@@ -4,6 +4,7 @@
 //
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 个人中心与全局系统设置主视图
 ///
@@ -36,9 +37,48 @@ public struct SettingsHomeView: View {
     @State private var toastMessage: String? = nil
     @State private var toastTask: Task<Void, Never>? = nil
 
+    // 云端备份与本地导出导入
+    @State private var backupStore = CloudBackupStore.shared
+    @State private var showExportOptionsDialog: Bool = false
+    @State private var isExportCompressed: Bool = true
+    @State private var exportDocument: BackupExportDocument? = nil
+    @State private var isFileExporterPresented: Bool = false
+    @State private var exportDefaultFilename: String = "nemo_backup.json.gz"
+    @State private var isFileImporterPresented: Bool = false
+    @State private var showResetConfirmAlert: Bool = false
+    @State private var formattedStorageSize: String = "计算中..."
+
     private let wordGoalOptions: [Int] = LearningPreferencesConfig.Options.wordGoalOptions
     private let grammarGoalOptions: [Int] = LearningPreferencesConfig.Options.grammarGoalOptions
     private let resetHourOptions: [(hour: Int, label: String)] = LearningPreferencesConfig.Options.resetHourOptions
+
+    private static let exportFilenameFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmm"
+        return formatter
+    }()
+
+    private var activeToastMessage: String? {
+        toastMessage ?? backupStore.toastMessage
+    }
+
+    private var activeToastStyle: NemoToastStyle {
+        toastMessage != nil ? .success : backupStore.toastStyle
+    }
+
+    private func triggerLocalExport(compressed: Bool) {
+        isExportCompressed = compressed
+        let timestamp = Self.exportFilenameFormatter.string(from: Date())
+        let ext = compressed ? "json.gz" : "json"
+        exportDefaultFilename = "nemo_backup_\(timestamp).\(ext)"
+
+        Task {
+            if let data = await backupStore.prepareLocalExport(isCompressed: compressed) {
+                exportDocument = BackupExportDocument(data: data)
+                isFileExporterPresented = true
+            }
+        }
+    }
 
     private func showToast(_ message: String) {
         toastTask?.cancel()
@@ -50,19 +90,40 @@ public struct SettingsHomeView: View {
         }
     }
 
-    public init() {}
+    private func refreshStorageUsage() async {
+        let totalBytes = await Task.detached(priority: .utility) {
+            let fileManager = FileManager.default
+            guard let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                return Int64(0)
+            }
+            let folders = ["NemoLearning", "NemoDictionary", "NemoBackup", "NemoAuth"]
+            var sum: Int64 = 0
+            for folder in folders {
+                let dirUrl = appSupport.appendingPathComponent(folder, isDirectory: true)
+                if let enumerator = fileManager.enumerator(
+                    at: dirUrl,
+                    includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for case let fileUrl as URL in enumerator {
+                        if let values = try? fileUrl.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                           values.isRegularFile == true,
+                           let size = values.fileSize {
+                            sum += Int64(size)
+                        }
+                    }
+                }
+            }
+            return sum
+        }.value
 
-    @ViewBuilder
-    private func settingIcon(systemName: String, color: Color) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(color)
-                .frame(width: 28, height: 28)
-            Image(systemName: systemName)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white)
-        }
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.countStyle = .file
+        formattedStorageSize = totalBytes == 0 ? "0 KB" : formatter.string(fromByteCount: totalBytes)
     }
+
+    public init() {}
 
     public var body: some View {
         List {
@@ -73,7 +134,11 @@ public struct SettingsHomeView: View {
                         AccountManagementView()
                     } label: {
                         HStack(spacing: 12) {
-                            NemoAvatarView(avatarUrl: authStore.currentUser?.avatarUrl, size: 40)
+                            NemoAvatarView(
+                                username: authStore.currentUser?.username ?? "Nemo 用户",
+                                avatarUrl: authStore.currentUser?.avatarUrl,
+                                size: 40
+                            )
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
@@ -82,10 +147,9 @@ public struct SettingsHomeView: View {
                                         .foregroundStyle(Color.primary)
                                         .lineLimit(1)
 
-                                    if authStore.currentUser?.hasGoogleLinked == true {
-                                        Image(systemName: "checkmark.seal.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(.blue)
+                                    if authStore.currentUser?.isOnlyGoogleIdentity == true {
+                                        GoogleIconView()
+                                            .frame(width: 14, height: 14)
                                     }
                                 }
 
@@ -103,7 +167,7 @@ public struct SettingsHomeView: View {
                         isLoginSheetPresented = true
                     } label: {
                         HStack(spacing: 12) {
-                            NemoAvatarView(avatarUrl: nil, size: 40)
+                            NemoAvatarView(username: "未", avatarUrl: nil, size: 40)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("未登录")
@@ -125,15 +189,52 @@ public struct SettingsHomeView: View {
                 }
 
                 Button {
-                    // 接入云端备份动作
+                    Task {
+                        await backupStore.backupToCloud()
+                    }
                 } label: {
-                    Label("备份至云端", systemImage: "icloud.and.arrow.up")
-                }
+                    HStack(spacing: 12) {
+                        NemoSettingIcon(systemName: "icloud.and.arrow.up.fill", tint: .cyan, size: 28, cornerRadius: 7)
 
-                Button {
-                    // TODO: 接入云端备份历史
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("备份到云端")
+                                .font(.body)
+                                .foregroundStyle(.primary)
+
+                            Text("将当前进度安全保存在云端")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        if backupStore.isCloudSyncing {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(backupStore.isBusy)
+
+                NavigationLink {
+                    CloudBackupHistoryView()
                 } label: {
-                    Label("云端备份历史", systemImage: "clock.arrow.circlepath")
+                    HStack(spacing: 12) {
+                        NemoSettingIcon(systemName: "clock.arrow.circlepath", tint: .indigo, size: 28, cornerRadius: 7)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("云端备份历史")
+                                .font(.body)
+                                .foregroundStyle(.primary)
+
+                            Text("查看或从云端恢复历史备份")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+                    }
                 }
             } header: {
                 NemoSectionHeader("账户与同步")
@@ -145,7 +246,7 @@ public struct SettingsHomeView: View {
                     ThemeSettingsView()
                 } label: {
                     HStack(spacing: 12) {
-                        settingIcon(systemName: "circle.righthalf.filled", color: .purple)
+                        NemoSettingIcon(systemName: "circle.righthalf.filled", tint: .purple, size: 28, cornerRadius: 7)
 
                         Text("主题与外观")
                             .font(.body)
@@ -166,7 +267,7 @@ public struct SettingsHomeView: View {
             Section {
                 // 1. 每日单词目标
                 HStack(spacing: 12) {
-                    settingIcon(systemName: "target", color: .orange)
+                    NemoSettingIcon(systemName: "target", tint: .orange, size: 28, cornerRadius: 7)
 
                     Text("每日单词目标")
                         .font(.body)
@@ -184,7 +285,7 @@ public struct SettingsHomeView: View {
 
                 // 2. 每日语法目标
                 HStack(spacing: 12) {
-                    settingIcon(systemName: "book.closed.fill", color: .green)
+                    NemoSettingIcon(systemName: "book.closed.fill", tint: .green, size: 28, cornerRadius: 7)
 
                     Text("每日语法目标")
                         .font(.body)
@@ -202,7 +303,7 @@ public struct SettingsHomeView: View {
 
                 // 3. 学习日重置时间
                 HStack(spacing: 12) {
-                    settingIcon(systemName: "timer", color: .mint)
+                    NemoSettingIcon(systemName: "timer", tint: .mint, size: 28, cornerRadius: 7)
 
                     Text("学习日重置时间")
                         .font(.body)
@@ -220,7 +321,7 @@ public struct SettingsHomeView: View {
 
                 // 4. 新内容乱序抽取
                 HStack(spacing: 12) {
-                    settingIcon(systemName: "shuffle", color: .teal)
+                    NemoSettingIcon(systemName: "shuffle", tint: .teal, size: 28, cornerRadius: 7)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("新内容乱序抽取")
@@ -257,7 +358,7 @@ public struct SettingsHomeView: View {
                     MemoryAlgorithmSettingsView()
                 } label: {
                     HStack(spacing: 12) {
-                        settingIcon(systemName: "brain.head.profile", color: .purple)
+                        NemoSettingIcon(systemName: "brain.head.profile", tint: .purple, size: 28, cornerRadius: 7)
 
                         Text("记忆算法配置")
                             .font(.body)
@@ -276,7 +377,7 @@ public struct SettingsHomeView: View {
                     // TODO: 接入 AI 工坊配置页
                 } label: {
                     HStack(spacing: 12) {
-                        settingIcon(systemName: "sparkles", color: .blue)
+                        NemoSettingIcon(systemName: "sparkles", tint: .blue, size: 28, cornerRadius: 7)
 
                         Text("AI 工坊配置")
                             .font(.body)
@@ -302,7 +403,7 @@ public struct SettingsHomeView: View {
                     TtsSettingsView()
                 } label: {
                     HStack(spacing: 12) {
-                        settingIcon(systemName: "speaker.wave.2.fill", color: .pink)
+                        NemoSettingIcon(systemName: "speaker.wave.2.fill", tint: .pink, size: 28, cornerRadius: 7)
 
                         Text("语音设置")
                             .font(.body)
@@ -320,67 +421,143 @@ public struct SettingsHomeView: View {
             // MARK: - 数据管理
             Section {
                 Button {
-                    // TODO: 接入导出学习数据交互
+                    showExportOptionsDialog = true
                 } label: {
-                    Label("导出学习数据", systemImage: "square.and.arrow.up")
+                    HStack(spacing: 12) {
+                        NemoSettingIcon(systemName: "square.and.arrow.up.fill", tint: .green, size: 28, cornerRadius: 7)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("导出数据")
+                                .font(.body)
+                                .foregroundStyle(.primary)
+
+                            Text("导出本地数据文件")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        if backupStore.isLocalTransferring {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
                 }
+                .buttonStyle(.plain)
+                .disabled(backupStore.isLocalTransferring)
 
                 Button {
-                    // TODO: 接入导入学习数据交互
+                    isFileImporterPresented = true
                 } label: {
-                    Label("导入学习数据", systemImage: "square.and.arrow.down")
-                }
+                    HStack(spacing: 12) {
+                        NemoSettingIcon(systemName: "square.and.arrow.down.fill", tint: .orange, size: 28, cornerRadius: 7)
 
-                HStack {
-                    Label("存储空间占用", systemImage: "internaldrive")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("导入本地数据")
+                                .font(.body)
+                                .foregroundStyle(.primary)
+
+                            Text("从文件恢复进度")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(backupStore.isLocalTransferring)
+
+                HStack(spacing: 12) {
+                    NemoSettingIcon(systemName: "internaldrive.fill", tint: .cyan, size: 28, cornerRadius: 7)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("存储空间占用")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+
+                        Text("本地词库与学习进度缓存")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Spacer()
-                    Text("14.2 MB")
+
+                    Text(formattedStorageSize)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
 
                 Button(role: .destructive) {
-                    // 接入重置学习数据二次确认弹窗
+                    showResetConfirmAlert = true
                 } label: {
-                    Label("重置学习数据", systemImage: "arrow.counterclockwise")
-                        .foregroundStyle(.red)
+                    HStack(spacing: 12) {
+                        NemoSettingIcon(systemName: "trash.fill", tint: .red, size: 28, cornerRadius: 7)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("重置学习进度")
+                                .font(.body)
+                                .foregroundStyle(.red)
+
+                            Text("清空所有数据 (慎用)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        if backupStore.isResettingProgress {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
                 }
+                .buttonStyle(.plain)
+                .disabled(backupStore.isResettingProgress)
 
                 if authStore.isLoggedIn {
                     Button(role: .destructive) {
                         isLogoutAlertPresented = true
                     } label: {
-                        Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
-                            .foregroundStyle(.red)
+                        HStack(spacing: 12) {
+                            NemoSettingIcon(systemName: "rectangle.portrait.and.arrow.right", tint: .red, size: 28, cornerRadius: 7)
+
+                            Text("退出登录")
+                                .font(.body)
+                                .foregroundStyle(.red)
+
+                            Spacer()
+                        }
                     }
+                    .buttonStyle(.plain)
                 }
             } header: {
                 NemoSectionHeader("数据管理")
             }
 
-            // MARK: - 关于 Nemo
+            // MARK: - 关于
             Section {
-                HStack {
-                    Label("应用版本", systemImage: "info.circle.fill")
-                    Spacer()
-                    Text("1.0.0 Dev (Build 2601)")
-                        .foregroundStyle(.secondary)
-                }
+                NavigationLink {
+                    AboutView()
+                } label: {
+                    HStack(spacing: 12) {
+                        NemoSettingIcon(systemName: "info.circle.fill", tint: .gray, size: 28, cornerRadius: 7)
 
-                HStack {
-                    Label("技术底座", systemImage: "swift")
-                    Spacer()
-                    Text("SwiftUI · Swift 6")
-                        .foregroundStyle(.secondary)
-                }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("关于 Nemo")
+                                .font(.body)
+                                .foregroundStyle(.primary)
 
-                HStack {
-                    Label("工程定位", systemImage: "shield.checkerboard")
-                    Spacer()
-                    Text("纯个人自用 (免 App Store 审核)")
-                        .foregroundStyle(.secondary)
+                            Text("版本 v\(AppVersionInfo.current().versionName) • 更新日志")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             } header: {
-                NemoSectionHeader("关于 Nemo")
+                NemoSectionHeader("关于")
             } footer: {
                 Text("Nemo 专注于极致纯粹、无干扰的高效日语学习体验。")
             }
@@ -422,29 +599,62 @@ public struct SettingsHomeView: View {
             guard oldValue != newValue else { return }
             showToast("每日语法目标已更新为 \(newValue) 条")
         }
-        .overlay(alignment: .top) {
-            if let toast = toastMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Text(toast)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.primary)
+        .alert("导出选项", isPresented: $showExportOptionsDialog) {
+            Button("压缩导出 (推荐)") {
+                triggerLocalExport(compressed: true)
+            }
+            Button("纯文本导出") {
+                triggerLocalExport(compressed: false)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("压缩导出能大幅减小文件体积并保护数据结构；纯文本导出则文件较大，但可用文本编辑器直接阅读，适合用于调试。")
+        }
+        .fileExporter(
+            isPresented: $isFileExporterPresented,
+            document: exportDocument,
+            contentType: isExportCompressed ? .data : .json,
+            defaultFilename: exportDefaultFilename
+        ) { result in
+            exportDocument = nil
+            backupStore.handleLocalExportCompletion(result)
+        }
+        .fileImporter(
+            isPresented: $isFileImporterPresented,
+            allowedContentTypes: [.json, .plainText, .gzip, .data],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                Task {
+                    await backupStore.importLocalBackup(from: url)
+                    await refreshStorageUsage()
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.ultraThickMaterial)
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
-                )
-                .shadow(color: Color.black.opacity(0.12), radius: 8, y: 4)
-                .padding(.top, 12)
-                .transition(.move(edge: .top).combined(with: .opacity))
+            case .failure(let error):
+                backupStore.showToast("选择文件失败: \(error.localizedDescription)", style: .error)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: toastMessage)
+        .alert("确认重置", isPresented: $showResetConfirmAlert) {
+            Button("取消", role: .cancel) {}
+            Button("确认重置", role: .destructive) {
+                Task {
+                    await backupStore.resetLearningData()
+                    await refreshStorageUsage()
+                }
+            }
+        } message: {
+            Text("您确定要重置所有学习进度吗？此操作将永久删除本地所有进度数据，且无法撤销。")
+        }
+        .task {
+            await refreshStorageUsage()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NemoBackupDidRestore"))) { _ in
+            Task {
+                await refreshStorageUsage()
+            }
+        }
+        .nemoToast(message: activeToastMessage, style: activeToastStyle)
     }
 }
 

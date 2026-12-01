@@ -10,6 +10,8 @@ import SwiftUI
 /// 负责全局窗口构建与外观模式（深浅色调度）的统一生命周期管理。
 @main
 struct NemoApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+
     @AppStorage("settings_dark_mode_option") private var storedDarkMode: String = "auto"
     @AppStorage("settings_auto_strategy") private var storedAutoStrategy: String = "follow_system"
     @AppStorage("settings_dark_start_time") private var darkModeStartTime: String = "21:00"
@@ -51,8 +53,24 @@ struct NemoApp: App {
                 // 1. 核心导航守卫：仅当开屏转场就绪且会话解析完成，才挂载主界面或登录页，避免启动动画期抢占主线程与 GPU
                 if !isCoverActive {
                     if authStore.shouldShowMainInterface {
-                        ContentView()
+                        if authStore.needsProfileSetup {
+                            ProfileSetupView()
+                                .transition(.opacity)
+                        } else if authStore.needsCloudRestorePrompt {
+                            CloudBackupHistoryView(
+                                isFromLogin: true,
+                                onSkipRestore: {
+                                    authStore.completeCloudRestorePrompt()
+                                },
+                                onRestoreSuccess: {
+                                    authStore.completeCloudRestorePrompt()
+                                }
+                            )
                             .transition(.opacity)
+                        } else {
+                            ContentView()
+                                .transition(.opacity)
+                        }
                     } else if authStore.shouldShowAuthentication {
                         // 未登录/未注册状态：全屏展示登录流程，严禁挂载主界面与底栏
                         LoginScreenView()
@@ -78,6 +96,22 @@ struct NemoApp: App {
                 async let deferredStartup: () = runDeferredStartupTasks()
                 _ = await (sessionResolution, deferredStartup)
             }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    Task.detached(priority: .utility) {
+                        await CloudBackupManager.shared.tryAutoBackup(intervalHours: 2)
+                    }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NemoAccountSessionCleared"))) { _ in
+                Task {
+                    await BackupSupplementalStorage.shared.clearAll()
+                    await CloudBackupManager.shared.clearAutoBackupTimestamp()
+                    await MainActor.run {
+                        CloudBackupStore.shared.clearSessionState()
+                    }
+                }
+            }
             .preferredColorScheme(currentColorScheme)
             .animation(.easeInOut(duration: 0.35), value: currentColorScheme)
         }
@@ -89,6 +123,9 @@ struct NemoApp: App {
         guard !Task.isCancelled else { return }
         AppStartupManager.shared.performStartupSync()
         SystemPermissionCoordinator.shared.requestStartupPermissionsAndProbeNetwork()
+        Task.detached(priority: .utility) {
+            await CloudBackupManager.shared.tryAutoBackup(intervalHours: 2)
+        }
     }
 
     /// 校验当前本地系统时间是否处于用户设定的深色时间窗口内

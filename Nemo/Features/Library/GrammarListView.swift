@@ -13,6 +13,9 @@ final class GrammarListStore {
     var isSyncing: Bool = false
     var syncStatusText: String? = nil
     var errorMessage: String? = nil
+    var toastMessage: String? = nil
+    var toastStyle: NemoToastStyle = .info
+    private var toastTask: Task<Void, Never>? = nil
 
     /// 标题：全量时显示“语法列表”，选中分级时动态联动
     var headerTitle: String {
@@ -68,7 +71,21 @@ final class GrammarListStore {
         self.learnedGrammarIds = Set(states.values.filter { $0.repetitionCount > 0 }.map(\.grammarId))
     }
 
-    /// 初始化载入：优先读取本地离线沙盒，若无数据则自动触发云端拉取
+    /// 从本地缓存重载语法列表
+    func reloadFromLocalCache() async {
+        do {
+            let cached = try await DictionaryLocalStorage.shared.loadGrammars().filter { !$0.isDelisted }
+            if !cached.isEmpty {
+                self.allGrammars = cached
+                self.errorMessage = nil
+                self.isLoading = false
+            }
+        } catch {
+            // 忽略读取异常
+        }
+    }
+
+    /// 初始化载入：优先读取本地离线沙盒，若无数据则自动触发云端同步
     func loadInitialData() async {
         await reloadStudyStates()
         do {
@@ -79,44 +96,64 @@ final class GrammarListStore {
                 return
             }
         } catch {
-            // 本地读取异常时继续尝试云端拉取
+            // 本地读取异常时继续尝试云端同步
         }
 
-        await syncFromRemote()
+        await syncFromRemote(forceIncremental: false)
     }
 
-    /// 从 Supabase 云端全量同步语法库并持久化到本地
-    func syncFromRemote() async {
+    /// 经由统一同步中枢拉取云端更新并刷新列表
+    func syncFromRemote(forceIncremental: Bool = false) async {
         isSyncing = true
         errorMessage = nil
-        syncStatusText = "正在连接云端语法库..."
+        syncStatusText = forceIncremental ? "正在检查语法库更新..." : "正在连接云端语法库..."
 
         do {
-            let remoteGrammars = try await SupabaseDictionaryService.shared.fetchAllGrammars { current, total in
-                Task { @MainActor in
-                    self.syncStatusText = "正在下载语法库 (\(current)/\(total))..."
+            let result = try await DictionarySyncManager.shared.performDictionarySync(
+                forceFullSync: false,
+                forceIncremental: forceIncremental
+            )
+            let updatedGrammars = try await DictionaryLocalStorage.shared.loadGrammars().filter { !$0.isDelisted }
+            self.allGrammars = updatedGrammars
+            await reloadStudyStates()
+
+            if forceIncremental {
+                if result.updatedWords > 0 || result.updatedGrammars > 0 {
+                    var parts: [String] = []
+                    if result.updatedWords > 0 { parts.append("\(result.updatedWords) 个单词") }
+                    if result.updatedGrammars > 0 { parts.append("\(result.updatedGrammars) 条语法") }
+                    showToast("已增量更新 " + parts.joined(separator: "、"), style: .success)
+                } else {
+                    showToast("已是最新语法库 (V\(result.remoteVersion))", style: .info)
                 }
             }
-
-            if !remoteGrammars.isEmpty {
-                try await DictionaryLocalStorage.shared.saveGrammars(remoteGrammars)
-                self.allGrammars = remoteGrammars.filter { !$0.isDelisted }
-            }
-            await reloadStudyStates()
-            self.isLoading = false
-            self.isSyncing = false
-            self.syncStatusText = nil
         } catch {
-            self.errorMessage = "语法库同步失败，请检查网络连接"
-            self.isLoading = false
-            self.isSyncing = false
-            self.syncStatusText = nil
+            if allGrammars.isEmpty {
+                self.errorMessage = "语法库同步失败，请检查网络连接"
+            } else if forceIncremental {
+                showToast("语法库同步失败，请检查网络连接", style: .error)
+            }
         }
+
+        self.isLoading = false
+        self.isSyncing = false
+        self.syncStatusText = nil
     }
 
     /// 原生下拉刷新增量触发
     func refresh() async {
-        await syncFromRemote()
+        await syncFromRemote(forceIncremental: true)
+    }
+
+    private func showToast(_ message: String, style: NemoToastStyle) {
+        toastTask?.cancel()
+        toastStyle = style
+        toastMessage = message
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = nil
+        }
     }
 }
 
@@ -251,6 +288,10 @@ public struct GrammarListView: View {
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NemoLearningSessionDidFinish"))) { _ in
             Task { await store.reloadStudyStates() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NemoDictionarySyncDidFinish"))) { _ in
+            Task { await store.reloadFromLocalCache() }
+        }
+        .nemoToast(message: store.toastMessage, style: store.toastStyle)
     }
 
     // MARK: - 语法列表渲染（基于 Cell 复用 List 保证大体量满帧，支持入场动效）

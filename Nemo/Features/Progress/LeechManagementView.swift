@@ -112,9 +112,9 @@ public final class LeechManagementStore {
             #if canImport(UIKit)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             #endif
-            showToast("已恢复单词，重新加入复习队列", isError: false)
+            showToast("单词已恢复至学习队列", isError: false)
         } catch {
-            showToast("恢复失败，请重试", isError: true)
+            showToast("恢复失败", isError: true)
         }
     }
 
@@ -132,9 +132,9 @@ public final class LeechManagementStore {
             #if canImport(UIKit)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             #endif
-            showToast("已恢复语法，重新加入复习队列", isError: false)
+            showToast("语法已恢复至学习队列", isError: false)
         } catch {
-            showToast("恢复失败，请重试", isError: true)
+            showToast("恢复失败", isError: true)
         }
     }
 
@@ -239,9 +239,9 @@ public struct LeechManagementView: View {
         case .word:
             if store.skippedWords.isEmpty {
                 ContentUnavailableView(
-                    "暂无已冻结的单词",
+                    "暂无待复学单词",
                     systemImage: "checkmark.circle.fill",
-                    description: Text("目前没有被水蛭哨兵冻结或手动暂停的单词卡片")
+                    description: Text("当前没有被冻结的难点单词，继续保持哦")
                 )
                 .foregroundStyle(.orange, .secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -272,9 +272,9 @@ public struct LeechManagementView: View {
         case .grammar:
             if store.skippedGrammars.isEmpty {
                 ContentUnavailableView(
-                    "暂无已冻结的语法",
+                    "暂无待复学语法",
                     systemImage: "checkmark.circle.fill",
-                    description: Text("目前没有被水蛭哨兵冻结或手动暂停的语法卡片")
+                    description: Text("当前没有被冻结的难点语法，继续保持哦")
                 )
                 .foregroundStyle(.green, .secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

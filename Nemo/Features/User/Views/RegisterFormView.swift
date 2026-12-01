@@ -2,6 +2,13 @@ import SwiftUI
 
 /// 注册表单视图
 public struct RegisterFormView: View {
+    private enum Field: Hashable {
+        case username
+        case email
+        case password
+        case confirmPassword
+    }
+
     @Binding public var username: String
     @Binding public var email: String
     @Binding public var password: String
@@ -16,7 +23,7 @@ public struct RegisterFormView: View {
     public var onNavigateToLogin: () -> Void
     public var onGoogleRegister: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var focusedField: Field?
 
     public init(
         username: Binding<String>,
@@ -48,114 +55,118 @@ public struct RegisterFormView: View {
         self.onGoogleRegister = onGoogleRegister
     }
 
-    private var isDark: Bool {
-        colorScheme == .dark
-    }
-
-    private var titleTextColor: Color {
-        isDark ? .white : Color(red: 0.06, green: 0.09, blue: 0.16)
-    }
-
-    private var descTextColor: Color {
-        isDark ? Color.white.opacity(0.60) : Color(red: 0.39, green: 0.45, blue: 0.55)
-    }
-
-    private var capsuleBg: Color {
-        isDark ? Color.white.opacity(0.10) : Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.06)
-    }
-
-    private var capsuleTextColor: Color {
-        isDark ? Color(red: 0.49, green: 0.83, blue: 0.99) : Color(red: 0.14, green: 0.39, blue: 0.92)
-    }
-
-    private var dividerColor: Color {
-        isDark ? Color.white.opacity(0.10) : Color(red: 0.88, green: 0.91, blue: 0.94)
-    }
-
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 标题行：左侧标题与副标题，右侧【去登录】胶囊切换
-            HStack(alignment: .center) {
+            // 标题行：左侧标题与副标题，右侧【去登录】磨砂液态玻璃胶囊
+            HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("开启旅程")
                         .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(titleTextColor)
+                        .foregroundStyle(.primary)
                         .tracking(-0.5)
 
                     Text("开启您的沉浸式日语假名习得之旅")
                         .font(.system(size: 13))
-                        .foregroundStyle(descTextColor)
+                        .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
-                Button(action: onNavigateToLogin) {
+                NemoFrostedGlassButton(
+                    shape: Capsule(),
+                    isEnabled: !isLoading,
+                    action: onNavigateToLogin
+                ) {
                     Text("去登录")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(capsuleTextColor)
+                        .foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .background(capsuleBg)
-                        .clipShape(Capsule())
                 }
-                .buttonStyle(NemoPressableButtonStyle())
             }
 
-            Spacer().frame(height: 20)
+            Spacer().frame(height: 24)
 
             // 输入框列表
-            VStack(spacing: 12) {
-                // 1. 称呼
+            VStack(spacing: 14) {
                 AuthTextField(
-                    text: $username,
+                    text: Binding(
+                        get: { username },
+                        set: { newValue in
+                            username = String(newValue.prefix(16))
+                        }
+                    ),
                     placeholder: "您的称呼（选填，最多16字）",
-                    systemImage: "person",
-                    keyboardType: .default
+                    systemImage: "person.fill",
+                    isEnabled: !isLoading,
+                    keyboardType: .default,
+                    submitLabel: .next,
+                    onSubmit: { focusedField = .email }
                 )
+                .focused($focusedField, equals: .username)
 
-                // 2. 邮箱
                 AuthTextField(
                     text: $email,
                     placeholder: "电子邮箱地址",
-                    systemImage: "envelope",
+                    systemImage: "envelope.fill",
                     isError: emailError,
+                    isEnabled: !isLoading,
                     keyboardType: .emailAddress,
-                    textContentType: .emailAddress
+                    textContentType: .emailAddress,
+                    submitLabel: .next,
+                    onSubmit: { focusedField = .password }
                 )
+                .focused($focusedField, equals: .email)
 
-                // 3. 设置密码
                 AuthTextField(
                     text: $password,
                     placeholder: "设置密码（至少 8 位）",
-                    systemImage: "lock",
+                    systemImage: "lock.fill",
                     isSecure: true,
                     isPasswordVisible: $isPasswordVisible,
                     isError: passwordError,
-                    textContentType: .newPassword
+                    isEnabled: !isLoading,
+                    textContentType: .newPassword,
+                    submitLabel: .next,
+                    onSubmit: { focusedField = .confirmPassword }
                 )
+                .focused($focusedField, equals: .password)
 
-                // 4. 确认密码
                 AuthTextField(
                     text: $confirmPassword,
-                    placeholder: "再次输入密码确认",
-                    systemImage: "lock",
+                    placeholder: "确认密码",
+                    systemImage: "lock.fill",
                     isSecure: true,
                     isPasswordVisible: $isConfirmPasswordVisible,
                     isError: confirmPasswordError,
+                    isEnabled: !isLoading,
                     textContentType: .newPassword,
-                    onSubmit: onRegister
+                    submitLabel: .done,
+                    onSubmit: {
+                        focusedField = nil
+                        onRegister()
+                    }
                 )
+                .focused($focusedField, equals: .confirmPassword)
             }
 
             Spacer().frame(height: 16)
 
             // 全宽立即注册按钮
-            Button(action: onRegister) {
+            NemoColoredGlassButton(
+                cornerRadius: 15,
+                height: 52,
+                isEnabled: !isLoading,
+                action: {
+                    focusedField = nil
+                    onRegister()
+                }
+            ) {
                 HStack(spacing: 4) {
                     if isLoading {
                         ProgressView()
                             .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                            .frame(width: 18, height: 18)
+                            .frame(width: 20, height: 20)
                     } else {
                         Text("立即注册")
                             .font(.system(size: 15, weight: .semibold))
@@ -166,43 +177,22 @@ public struct RegisterFormView: View {
                             .foregroundStyle(.white)
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .background(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.15, green: 0.39, blue: 0.96),
-                            Color(red: 0.08, green: 0.32, blue: 0.90)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                .shadow(
-                    color: Color(red: 0.15, green: 0.39, blue: 0.96).opacity(0.35),
-                    radius: 10,
-                    x: 0,
-                    y: 3
-                )
             }
-            .buttonStyle(NemoPressableButtonStyle())
-            .disabled(isLoading)
 
             Spacer().frame(height: 14)
 
             // 分割线「或」
             HStack(spacing: 14) {
                 Rectangle()
-                    .fill(dividerColor)
+                    .fill(Color.primary.opacity(0.12))
                     .frame(height: 1)
 
                 Text("或")
                     .font(.system(size: 12))
-                    .foregroundStyle(descTextColor)
+                    .foregroundStyle(.secondary)
 
                 Rectangle()
-                    .fill(dividerColor)
+                    .fill(Color.primary.opacity(0.12))
                     .frame(height: 1)
             }
             .padding(.vertical, 4)
@@ -212,8 +202,11 @@ public struct RegisterFormView: View {
             // Google 快捷注册按钮
             GoogleLoginButton(
                 title: "使用 Google 账号快捷注册",
-                isLoading: false,
-                action: onGoogleRegister
+                isLoading: isLoading,
+                action: {
+                    focusedField = nil
+                    onGoogleRegister()
+                }
             )
         }
         .padding(.horizontal, 28)

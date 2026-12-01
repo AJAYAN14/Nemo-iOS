@@ -295,6 +295,37 @@ public final class MockAuthService: AuthService, @unchecked Sendable {
         return updated
     }
 
+    public func uploadAvatar(imageData: Data) async throws -> User {
+        lock.lock()
+        guard let current = simulatedUser else {
+            lock.unlock()
+            throw NSError(domain: "AuthError", code: 401, userInfo: [NSLocalizedDescriptionKey: "用户未登录"])
+        }
+        guard !imageData.isEmpty else {
+            lock.unlock()
+            throw NSError(domain: "AuthError", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的图片数据"])
+        }
+        guard imageData.count <= 20 * 1024 * 1024 else {
+            lock.unlock()
+            throw NSError(domain: "AuthError", code: 413, userInfo: [NSLocalizedDescriptionKey: "图片大小超过 20MB 限制"])
+        }
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let publicUrl = "https://cdn.nemo.jp/avatars/\(current.id).jpg?t=\(timestamp)"
+        let updated = User(
+            id: current.id,
+            username: current.username,
+            email: current.email,
+            avatarUrl: publicUrl,
+            sessionToken: current.sessionToken,
+            hasGoogleLinked: current.hasGoogleLinked,
+            isOnlyGoogleIdentity: current.isOnlyGoogleIdentity,
+            isNewUser: current.isNewUser
+        )
+        lock.unlock()
+        setSimulatedUser(updated)
+        return updated
+    }
+
     private func setSimulatedUser(_ user: User?) {
         lock.lock()
         self.simulatedUser = user

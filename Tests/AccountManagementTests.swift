@@ -131,6 +131,12 @@ public struct AccountManagementTests {
                 let sendResult = await authStore.requestPasswordResetOtp(email: "reset@nemo.jp")
                 expectTrue(sendResult, "应成功发送重置密码验证码")
 
+                // Stage 1: 少于 8 位验证码必须被严格拦截
+                let shortOtp = await authStore.verifyPasswordResetOtp(email: "reset@nemo.jp", otp: "123456")
+                expectFalse(shortOtp, "少于 8 位验证码应被拦截")
+                let shortOtpErr = await MainActor.run { authStore.operationError }
+                expectEqual(shortOtpErr, "请输入 8 位验证码", "应提示请输入 8 位验证码")
+
                 // Stage 1: 校验验证码（错误验证码被拦截）
                 let wrongOtp = await authStore.verifyPasswordResetOtp(email: "reset@nemo.jp", otp: "99999999")
                 expectFalse(wrongOtp, "错误重置验证码应被拦截")
@@ -242,19 +248,27 @@ public struct AccountManagementTests {
                 let authStore = await MainActor.run { AuthStore(authService: mockService) }
                 await authStore.resolveSession()
 
-                // 1. 设置预设渐变头像 preset:5
-                let presetSuccess = await authStore.updateAvatar(avatarUrl: "preset:5")
-                expectTrue(presetSuccess, "预设头像应更新成功")
+                // 1. 设置标准预设渐变头像 preset:sunset
+                let presetSuccess = await authStore.updateAvatar(avatarUrl: "preset:sunset")
+                expectTrue(presetSuccess, "标准预设头像 preset:sunset 应更新成功")
                 let avatarUrl1 = await MainActor.run { authStore.currentUser?.avatarUrl }
-                expectEqual(avatarUrl1, "preset:5", "用户头像应为 preset:5")
+                expectEqual(avatarUrl1, "preset:sunset", "用户头像应为 preset:sunset")
 
-                // 2. 清除头像（恢复默认）
+                // 2. 上传二进制头像数据至存储桶
+                let sampleJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+                let uploadSuccess = await authStore.uploadAvatar(imageData: sampleJpeg)
+                expectTrue(uploadSuccess, "二进制头像上传应成功")
+                let uploadedAvatarUrl = await MainActor.run { authStore.currentUser?.avatarUrl }
+                expectTrue(uploadedAvatarUrl?.contains("/avatars/") == true, "上传后的头像应为存储桶 URL")
+                expectTrue(uploadedAvatarUrl?.contains("?t=") == true, "上传后的头像 URL 必须附加防缓存参数 ?t=")
+
+                // 3. 清除头像（恢复默认）
                 let clearSuccess = await authStore.updateAvatar(avatarUrl: "")
                 expectTrue(clearSuccess, "头像清除应成功")
                 let avatarUrl2 = await MainActor.run { authStore.currentUser?.avatarUrl }
                 expectNil(avatarUrl2, "用户头像应恢复为 nil")
 
-                // 3. 网络头像自动附加防缓存时间戳
+                // 4. 网络头像自动附加防缓存时间戳
                 let networkUrl = "https://cdn.nemo.jp/avatars/user_1.png"
                 let networkSuccess = await authStore.updateAvatar(avatarUrl: networkUrl)
                 expectTrue(networkSuccess, "网络头像更新应成功")

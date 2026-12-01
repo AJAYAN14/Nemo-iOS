@@ -5,12 +5,18 @@ public actor DictionaryLocalStorage {
     public static let shared = DictionaryLocalStorage()
 
     private let fileManager = FileManager.default
+    private let customDirectoryURL: URL?
     private var cachedWords: [Word]?
     private var cachedGrammars: [Grammar]?
 
+    public init(directoryURL: URL? = nil) {
+        self.customDirectoryURL = directoryURL
+    }
+
     private var storageDirectory: URL {
-        let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = appSupport.appendingPathComponent("NemoDictionary", isDirectory: true)
+        let dir = customDirectoryURL ?? fileManager
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("NemoDictionary", isDirectory: true)
         if !fileManager.fileExists(atPath: dir.path) {
             try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -47,26 +53,99 @@ public actor DictionaryLocalStorage {
         return grammars.count
     }
 
+    /// 全量更新单词并在本地将云端缺失的旧词条标记为已下架（保留供历史记录引用）
+    public func applyFullWords(_ remoteWords: [Word]) throws {
+        let merged = mergeFullItems(
+            current: (try? loadWords()) ?? [],
+            remote: remoteWords,
+            id: \.id,
+            isDelisted: \.isDelisted,
+            markDelisted: { word in
+                Word(
+                    id: word.id,
+                    rawId: word.rawId,
+                    japanese: word.japanese,
+                    hiragana: word.hiragana,
+                    chinese: word.chinese,
+                    level: word.level,
+                    pos: word.pos,
+                    example1: word.example1,
+                    gloss1: word.gloss1,
+                    example2: word.example2,
+                    gloss2: word.gloss2,
+                    example3: word.example3,
+                    gloss3: word.gloss3,
+                    isDelisted: true,
+                    updatedAt: word.updatedAt
+                )
+            }
+        )
+        try saveWords(merged)
+    }
+
+    /// 全量更新语法并在本地将云端缺失的旧语法标记为已下架（保留供历史记录引用）
+    public func applyFullGrammars(_ remoteGrammars: [Grammar]) throws {
+        let merged = mergeFullItems(
+            current: (try? loadGrammars()) ?? [],
+            remote: remoteGrammars,
+            id: \.id,
+            isDelisted: \.isDelisted,
+            markDelisted: { grammar in
+                Grammar(
+                    id: grammar.id,
+                    rawId: grammar.rawId,
+                    level: grammar.level,
+                    title: grammar.title,
+                    content: grammar.content,
+                    isDelisted: true,
+                    updatedAt: grammar.updatedAt
+                )
+            }
+        )
+        try saveGrammars(merged)
+    }
+
     /// 增量更新或追加单词
     public func upsertWords(_ newWords: [Word]) throws {
-        let currentWords = (try? loadWords()) ?? []
-        var wordMap = Dictionary(currentWords.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-        for word in newWords {
-            wordMap[word.id] = word
-        }
-        let merged = wordMap.values.sorted { $0.id < $1.id }
+        let merged = upsertItems(current: (try? loadWords()) ?? [], incoming: newWords, id: \.id)
         try saveWords(merged)
     }
 
     /// 增量更新或追加语法
     public func upsertGrammars(_ newGrammars: [Grammar]) throws {
-        let currentGrammars = (try? loadGrammars()) ?? []
-        var grammarMap = Dictionary(currentGrammars.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-        for grammar in newGrammars {
-            grammarMap[grammar.id] = grammar
-        }
-        let merged = grammarMap.values.sorted { $0.id < $1.id }
+        let merged = upsertItems(current: (try? loadGrammars()) ?? [], incoming: newGrammars, id: \.id)
         try saveGrammars(merged)
+    }
+
+    private func mergeFullItems<T>(
+        current: [T],
+        remote: [T],
+        id: (T) -> Int,
+        isDelisted: (T) -> Bool,
+        markDelisted: (T) -> T
+    ) -> [T] {
+        var map = Dictionary(current.map { (id($0), $0) }, uniquingKeysWith: { _, new in new })
+        let remoteIds = Set(remote.map(id))
+
+        for (itemId, existing) in map where !remoteIds.contains(itemId) && !isDelisted(existing) {
+            map[itemId] = markDelisted(existing)
+        }
+        for item in remote {
+            map[id(item)] = item
+        }
+        return map.values.sorted { id($0) < id($1) }
+    }
+
+    private func upsertItems<T>(
+        current: [T],
+        incoming: [T],
+        id: (T) -> Int
+    ) -> [T] {
+        var map = Dictionary(current.map { (id($0), $0) }, uniquingKeysWith: { _, new in new })
+        for item in incoming {
+            map[id(item)] = item
+        }
+        return map.values.sorted { id($0) < id($1) }
     }
 
     /// 持久化写入全量单词数据

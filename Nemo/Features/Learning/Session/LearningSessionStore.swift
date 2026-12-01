@@ -420,16 +420,15 @@ public final class LearningSessionStore {
         return grammarsQueue[currentIndex]
     }
 
-    /// 当前会话中剩余待处理卡片数
+    /// 当前会话中剩余待处理卡片数（统计当前活动队列全长）
     public var remainingCount: Int {
         guard !isSessionFinished else { return 0 }
-        let total = mode == .word ? wordsQueue.count : grammarsQueue.count
-        return max(0, total - currentIndex)
+        return mode == .word ? wordsQueue.count : grammarsQueue.count
     }
 
-    /// 进度百分比 (0.0 ~ 1.0)，常规模式与今日目标联动，加餐模式按本组队列推进
+    /// 进度百分比 (0.0 ~ 1.0)，正式会话（含加餐）统一与今日目标联动，无持久化预览模式按本组队列推进
     public var progress: Double {
-        if isBonusSession || !shouldPersistSession {
+        if !shouldPersistSession {
             guard totalSessionCount > 0 else { return 0.0 }
             if isSessionFinished || completedCount >= totalSessionCount {
                 return 1.0
@@ -1186,15 +1185,12 @@ public final class LearningSessionStore {
         var learningCount = 0
         var reviewCount = 0
         var relearnCount = 0
-        let start = max(0, currentIndex)
-        if start < itemQueueTypes.count {
-            for idx in start..<itemQueueTypes.count {
-                switch itemQueueTypes[idx] {
-                case .new: newCount += 1
-                case .learning: learningCount += 1
-                case .review: reviewCount += 1
-                case .relearn: relearnCount += 1
-                }
+        for queueType in itemQueueTypes {
+            switch queueType {
+            case .new: newCount += 1
+            case .learning: learningCount += 1
+            case .review: reviewCount += 1
+            case .relearn: relearnCount += 1
             }
         }
         self.queueCounts = QueueCountState(
@@ -2061,6 +2057,9 @@ public final class LearningSessionStore {
             try? await learningStorage.clearSessionSnapshot(modeKey: mode.storageKey)
             await buildAndApplyFinalStats(totalCountOverride: nil)
             NotificationCenter.default.post(name: Notification.Name("NemoLearningSessionDidFinish"), object: nil)
+            Task.detached(priority: .utility) {
+                await CloudBackupManager.shared.performImmediateAutoBackup()
+            }
         } else {
             let duration = max(Date().timeIntervalSince(sessionStartTime), 1.0)
             let today = activeLearningDay()
@@ -2465,55 +2464,29 @@ public final class LearningSessionStore {
         )
     }
 
+    private enum CardExclusionAction {
+        case bury(day: Int)
+        case suspend
+    }
+
     /// 搁置当前卡片（持久化今日埋藏状态，今日不再出现，明日自动回归）
     public func buryCurrent() {
-        guard case .learning = status else { return }
-        autoRevealTask?.cancel()
-        autoRevealTask = nil
-        autoRevealProgress = nil
-        delayTimerTask?.cancel()
-        delayTimerTask = nil
-        delayTargetMillis = 0
-        delayRemainingSeconds = 0
-        undoSnapshot = nil
-
-        let today = activeLearningDay()
-        let title = mode == .word ? (currentWord?.japanese ?? "") : (currentGrammar?.title ?? "")
-
-        #if canImport(UIKit)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        #endif
-        showToast("已暂缓: \(title) (今日不再出现)", style: .warning)
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if self.mode == .word, let word = self.currentWord {
-                let previous = try? await self.learningStorage.getStudyState(wordId: word.id)
-                var state = previous ?? WordStudyState.newCard(wordId: word.id)
-                state.buriedUntilDay = today
-                state.lastModifiedTime = LearningScheduler.currentEpochMillis()
-                try? await self.learningStorage.saveStudyState(state)
-                self.learningSteps.removeValue(forKey: word.id)
-                self.learningDueTimes.removeValue(forKey: word.id)
-                self.totalSessionCount = max(self.completedCount, self.totalSessionCount - 1)
-                await self.removeCurrentWordAndSelectNext()
-            } else if self.mode == .grammar, let grammar = self.currentGrammar {
-                let previous = try? await self.learningStorage.getGrammarStudyState(grammarId: grammar.id)
-                var state = previous ?? GrammarStudyState.newCard(grammarId: grammar.id)
-                state.buriedUntilDay = today
-                state.lastModifiedTime = LearningScheduler.currentEpochMillis()
-                try? await self.learningStorage.saveGrammarStudyState(state)
-                self.learningSteps.removeValue(forKey: grammar.id)
-                self.learningDueTimes.removeValue(forKey: grammar.id)
-                self.totalSessionCount = max(self.completedCount, self.totalSessionCount - 1)
-                await self.removeCurrentGrammarAndSelectNext()
-            }
-        }
+        excludeCurrentCard(action: .bury(day: activeLearningDay()))
     }
 
     /// 暂停当前卡片（标记跳过 isSkipped = true 并原子持久化，从当前会话推进至下一项）
     public func suspendCurrent() {
+        excludeCurrentCard(action: .suspend)
+    }
+
+    private func excludeCurrentCard(action: CardExclusionAction) {
         guard case .learning = status else { return }
+
+        TtsSpeechService.shared.stop()
+        isPlayingAudio = false
+        playingText = nil
+        playingAudioId = nil
+
         autoRevealTask?.cancel()
         autoRevealTask = nil
         autoRevealProgress = nil
@@ -2521,33 +2494,66 @@ public final class LearningSessionStore {
         delayTimerTask = nil
         delayTargetMillis = 0
         delayRemainingSeconds = 0
+        waitingTimerTask?.cancel()
+        waitingTimerTask = nil
+        activeWaitingUntilMillis = 0
+        advanceTask?.cancel()
+        advanceTask = nil
         undoSnapshot = nil
 
         let title = mode == .word ? (currentWord?.japanese ?? "") : (currentGrammar?.title ?? "")
+        switch action {
+        case .bury:
+            #if canImport(UIKit)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            showToast("已暂缓: \(title) (今日不再出现)", style: .warning)
+        case .suspend:
+            #if canImport(UIKit)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            #endif
+            showToast("已暂停: \(title)", style: .warning)
+        }
 
-        #if canImport(UIKit)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        #endif
-        showToast("已暂停: \(title)", style: .warning)
-
-        Task { @MainActor [weak self] in
+        status = .processing
+        advanceTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if case .processing = self.status {
+                    self.status = .learning(isFlipped: self.isFlipped)
+                }
+            }
+
             if self.mode == .word, let word = self.currentWord {
                 let previous = try? await self.learningStorage.getStudyState(wordId: word.id)
+                guard !Task.isCancelled else { return }
                 var state = previous ?? WordStudyState.newCard(wordId: word.id)
-                state.isSkipped = true
+                switch action {
+                case .bury(let day):
+                    state.buriedUntilDay = day
+                case .suspend:
+                    state.isSkipped = true
+                }
                 state.lastModifiedTime = LearningScheduler.currentEpochMillis()
                 try? await self.learningStorage.saveStudyState(state)
+                guard !Task.isCancelled else { return }
                 self.learningSteps.removeValue(forKey: word.id)
                 self.learningDueTimes.removeValue(forKey: word.id)
                 self.totalSessionCount = max(self.completedCount, self.totalSessionCount - 1)
                 await self.removeCurrentWordAndSelectNext()
             } else if self.mode == .grammar, let grammar = self.currentGrammar {
                 let previous = try? await self.learningStorage.getGrammarStudyState(grammarId: grammar.id)
+                guard !Task.isCancelled else { return }
                 var state = previous ?? GrammarStudyState.newCard(grammarId: grammar.id)
-                state.isSkipped = true
+                switch action {
+                case .bury(let day):
+                    state.buriedUntilDay = day
+                case .suspend:
+                    state.isSkipped = true
+                }
                 state.lastModifiedTime = LearningScheduler.currentEpochMillis()
                 try? await self.learningStorage.saveGrammarStudyState(state)
+                guard !Task.isCancelled else { return }
                 self.learningSteps.removeValue(forKey: grammar.id)
                 self.learningDueTimes.removeValue(forKey: grammar.id)
                 self.totalSessionCount = max(self.completedCount, self.totalSessionCount - 1)

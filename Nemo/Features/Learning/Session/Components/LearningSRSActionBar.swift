@@ -66,7 +66,7 @@ public struct LearningSRSActionBar: View {
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: isFlipped)
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.top, 8)
     }
 }
 

@@ -18,20 +18,25 @@ public struct LearningSRSRatingButton: View {
 
     public var body: some View {
         Button(action: onClick) {
-            VStack(spacing: 3) {
+            VStack(spacing: 4) {
                 Text(quality.label)
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(quality.themeColor)
 
                 Text(intervalText)
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
                     .foregroundStyle(quality.themeColor.opacity(0.85))
             }
-            .frame(maxWidth: .infinity, minHeight: 52)
-            .background(quality.containerBackgroundColor)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .background(
+                ZStack {
+                    Color(uiColor: .secondarySystemGroupedBackground)
+                    quality.containerBackgroundColor
+                }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .strokeBorder(quality.themeColor.opacity(0.25), lineWidth: 1)
             )
         }

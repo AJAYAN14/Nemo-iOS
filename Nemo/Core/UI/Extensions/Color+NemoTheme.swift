@@ -57,4 +57,19 @@ public extension Color {
     static let nemoSplashShapeViolet = Color(red: 0xA7 / 255.0, green: 0x8B / 255.0, blue: 0xFA / 255.0)
     /// 启动屏漂浮装饰明蓝圆角块
     static let nemoSplashShapeBlue = Color(red: 0x60 / 255.0, green: 0xA5 / 255.0, blue: 0xFA / 255.0)
+
+    // MARK: - 认证与天幕语义色彩（匹配 Metal 天幕底部渐变融合）
+
+    /// 认证界面深色模式画布底色 (#0D0C11)
+    static let nemoAuthBackgroundDark = Color(red: 0x0D / 255.0, green: 0x0C / 255.0, blue: 0x11 / 255.0)
+    /// 认证界面浅色模式画布底色 (#F7F9FC)
+    static let nemoAuthBackgroundLight = Color(red: 0xF7 / 255.0, green: 0xF9 / 255.0, blue: 0xFC / 255.0)
+    /// 完善名片页深色模式画布底色 (#100F14)
+    static let nemoProfileSetupBackgroundDark = Color(red: 0x10 / 255.0, green: 0x0F / 255.0, blue: 0x14 / 255.0)
+    /// 认证主行动玻璃色调（深色）
+    static let nemoAuthGlassTintDark = Color(red: 0x25 / 255.0, green: 0x63 / 255.0, blue: 0xEB / 255.0)
+    /// 认证主行动玻璃色调（浅色）
+    static let nemoAuthGlassTintLight = Color(red: 0x0E / 255.0, green: 0x68 / 255.0, blue: 0xFF / 255.0)
+    /// 认证输入框深色底色 (#16151B)
+    static let nemoAuthFieldDark = Color(red: 0x16 / 255.0, green: 0x15 / 255.0, blue: 0x1B / 255.0)
 }

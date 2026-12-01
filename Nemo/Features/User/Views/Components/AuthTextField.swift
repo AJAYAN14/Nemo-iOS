@@ -8,8 +8,10 @@ public struct AuthTextField: View {
     public var isSecure: Bool
     public var isPasswordVisible: Binding<Bool>?
     public var isError: Bool
+    public var isEnabled: Bool
     public var keyboardType: UIKeyboardType
     public var textContentType: UITextContentType?
+    public var submitLabel: SubmitLabel
     public var onSubmit: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -22,8 +24,10 @@ public struct AuthTextField: View {
         isSecure: Bool = false,
         isPasswordVisible: Binding<Bool>? = nil,
         isError: Bool = false,
+        isEnabled: Bool = true,
         keyboardType: UIKeyboardType = .default,
         textContentType: UITextContentType? = nil,
+        submitLabel: SubmitLabel = .done,
         onSubmit: (() -> Void)? = nil
     ) {
         self._text = text
@@ -32,8 +36,10 @@ public struct AuthTextField: View {
         self.isSecure = isSecure
         self.isPasswordVisible = isPasswordVisible
         self.isError = isError
+        self.isEnabled = isEnabled
         self.keyboardType = keyboardType
         self.textContentType = textContentType
+        self.submitLabel = submitLabel
         self.onSubmit = onSubmit
     }
 
@@ -42,11 +48,7 @@ public struct AuthTextField: View {
     }
 
     private var containerBackground: Color {
-        if isDark {
-            return Color(red: 0.086, green: 0.082, blue: 0.106) // #16151B
-        } else {
-            return Color.white
-        }
+        isDark ? .nemoAuthFieldDark : .nemoSecondaryGroupedBackground
     }
 
     private var borderColor: Color {
@@ -54,20 +56,26 @@ public struct AuthTextField: View {
             return Color.red.opacity(0.85)
         }
         if isFocused {
-            return Color(red: 0.14, green: 0.38, blue: 0.96)
+            return isDark ? .nemoAuthGlassTintDark : .nemoAuthGlassTintLight
         }
-        if isDark {
-            return Color.white.opacity(0.08)
-        } else {
-            return Color(red: 0.88, green: 0.91, blue: 0.94) // #E2E8F0
+        return isDark ? Color.white.opacity(0.10) : Color.primary.opacity(0.10)
+    }
+
+    private var iconColor: Color {
+        if isError {
+            return .red
         }
+        if isFocused {
+            return isDark ? .nemoAuthGlassTintDark : .nemoAuthGlassTintLight
+        }
+        return .secondary
     }
 
     public var body: some View {
         HStack(spacing: 12) {
             Image(systemName: systemImage)
                 .font(.system(size: 17, weight: .regular))
-                .foregroundStyle(isError ? .red : (isFocused ? Color(red: 0.14, green: 0.38, blue: 0.96) : (isDark ? Color.white.opacity(0.45) : Color(red: 0.58, green: 0.64, blue: 0.72))))
+                .foregroundStyle(iconColor)
                 .frame(width: 22)
 
             Group {
@@ -77,12 +85,14 @@ public struct AuthTextField: View {
                     TextField(placeholder, text: $text)
                 }
             }
-            .font(.system(size: 15))
-            .foregroundStyle(isDark ? Color.white : Color(red: 0.06, green: 0.09, blue: 0.16))
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(.primary)
             .keyboardType(keyboardType)
             .textContentType(textContentType)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled(true)
+            .submitLabel(submitLabel)
+            .disabled(!isEnabled)
             .focused($isFocused)
             .onSubmit {
                 onSubmit?()
@@ -94,9 +104,10 @@ public struct AuthTextField: View {
                 } label: {
                     Image(systemName: passwordVisible.wrappedValue ? "eye.slash.fill" : "eye.fill")
                         .font(.system(size: 16))
-                        .foregroundStyle(isDark ? Color.white.opacity(0.45) : Color(red: 0.58, green: 0.64, blue: 0.72))
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .disabled(!isEnabled)
             }
         }
         .padding(.horizontal, 16)
@@ -108,10 +119,11 @@ public struct AuthTextField: View {
                 .stroke(borderColor, lineWidth: isFocused || isError ? 1.5 : 1.0)
         )
         .shadow(
-            color: isDark ? Color.black.opacity(0.25) : Color.black.opacity(0.03),
-            radius: 8,
+            color: isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.04),
+            radius: 10,
             x: 0,
-            y: 2
+            y: 3
         )
+        .opacity(isEnabled ? 1.0 : 0.6)
     }
 }

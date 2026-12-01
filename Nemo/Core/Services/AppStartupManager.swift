@@ -50,12 +50,18 @@ public final class AppStartupManager: ObservableObject {
         do {
             let result = try await syncManager.performDictionarySync(forceFullSync: false)
             lastSyncResult = result
-            isDictionaryReady = true
+            let ready = await syncManager.isDictionaryReady()
+            let postWordCount = await localStorage.getWordCount()
+            let postGrammarCount = await localStorage.getGrammarCount()
+            isDictionaryReady = ready || (postWordCount > 0 && postGrammarCount > 0)
+            NotificationCenter.default.post(name: Notification.Name("NemoDictionarySyncDidFinish"), object: nil)
         } catch {
             // 3. 离线弱网静默降级：捕获暂态网络异常，保护本地离线可用性
             lastError = error
             let ready = await syncManager.isDictionaryReady()
-            isDictionaryReady = ready || (localWordCount > 0)
+            let postWordCount = await localStorage.getWordCount()
+            isDictionaryReady = ready || (postWordCount > 0)
+            NotificationCenter.default.post(name: Notification.Name("NemoDictionarySyncDidFinish"), object: nil)
         }
     }
 

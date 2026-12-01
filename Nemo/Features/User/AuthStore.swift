@@ -32,6 +32,15 @@ public final class AuthStore {
     public var operationError: String?
     public var operationSuccess: String?
 
+    /// 重置密码流程保护标记（避免未登录找回密码验证 OTP 后过早切走界面）
+    public var isPasswordResetInProgress: Bool = false
+
+    /// 新用户首次登录后是否需要进入完善名片引导页
+    public var needsProfileSetup: Bool = false
+
+    /// 老用户主动登录成功后是否展示云端备份恢复引导页
+    public var needsCloudRestorePrompt: Bool = false
+
     /// 当前是否已处于有效登录状态
     public var isLoggedIn: Bool {
         currentUser != nil
@@ -96,6 +105,8 @@ public final class AuthStore {
         do {
             let user = try await authService.login(email: trimmedEmail, password: password)
             currentUser = user
+            needsProfileSetup = user.isNewUser
+            needsCloudRestorePrompt = !user.isNewUser
             isLoading = false
             successMessage = "登录成功"
             return true
@@ -125,13 +136,19 @@ public final class AuthStore {
             return false
         }
 
+        let trimmedName = String(username.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16))
+        let emailPrefix = trimmedEmail.split(separator: "@").first.map { String($0.prefix(16)) } ?? "用户"
+        let finalUsername = trimmedName.isEmpty ? emailPrefix : trimmedName
+
         isLoading = true
         errorMessage = nil
         successMessage = nil
 
         do {
-            let user = try await authService.register(username: username, email: trimmedEmail, password: password)
+            let user = try await authService.register(username: finalUsername, email: trimmedEmail, password: password)
             currentUser = user
+            needsProfileSetup = user.isNewUser
+            needsCloudRestorePrompt = false
             isLoading = false
             successMessage = "注册成功"
             return true
@@ -152,6 +169,8 @@ public final class AuthStore {
         do {
             let user = try await authService.signInWithGoogle()
             currentUser = user
+            needsProfileSetup = user.isNewUser
+            needsCloudRestorePrompt = !user.isNewUser
             isLoading = false
             successMessage = "Google 登录成功"
             return true
@@ -162,6 +181,50 @@ public final class AuthStore {
         }
     }
 
+    /// 跳过新用户完善名片引导
+    public func skipProfileSetup() {
+        needsProfileSetup = false
+    }
+
+    /// 结束老用户登录后云端备份恢复引导
+    public func completeCloudRestorePrompt() {
+        needsCloudRestorePrompt = false
+    }
+
+    /// 保存新用户完善名片（昵称与可选独立密码）
+    @discardableResult
+    public func completeProfileSetup(nickname: String, password: String?) async -> Bool {
+        guard !isLoading else { return false }
+        isLoading = true
+        errorMessage = nil
+
+        if let password, !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            do {
+                try await authService.completePasswordReset(newPassword: password)
+            } catch {
+                isLoading = false
+                errorMessage = "设置密码失败: \(error.localizedDescription)"
+                return false
+            }
+        }
+
+        let cleanNickname = String(nickname.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16))
+        if !cleanNickname.isEmpty, cleanNickname != currentUser?.username {
+            do {
+                let updated = try await authService.updateUsername(newUsername: cleanNickname)
+                currentUser = updated
+            } catch {
+                isLoading = false
+                errorMessage = "设置昵称失败: \(error.localizedDescription)"
+                return false
+            }
+        }
+
+        isLoading = false
+        needsProfileSetup = false
+        return true
+    }
+
     /// 退出登录
     public func logout() async {
         isLoading = true
@@ -169,11 +232,17 @@ public final class AuthStore {
             try await authService.logout()
             currentUser = nil
             currentStage = .welcome
+            needsProfileSetup = false
+            needsCloudRestorePrompt = false
+            isPasswordResetInProgress = false
             isSessionResolved = true
             isLoading = false
         } catch {
             currentUser = nil
             currentStage = .welcome
+            needsProfileSetup = false
+            needsCloudRestorePrompt = false
+            isPasswordResetInProgress = false
             isSessionResolved = true
             isLoading = false
         }
@@ -290,8 +359,8 @@ public final class AuthStore {
             operationError = "请输入验证码"
             return false
         }
-        guard trimmedOtp.count >= 6 && trimmedOtp.count <= 8 else {
-            operationError = "验证码格式不正确"
+        guard trimmedOtp.count == 8, trimmedOtp.allSatisfy(\.isNumber) else {
+            operationError = "请输入 8 位验证码"
             return false
         }
 
@@ -300,14 +369,14 @@ public final class AuthStore {
         operationSuccess = nil
 
         do {
-            let updated = try await authService.verifyEmailChangeOtp(email: newEmail, token: trimmedOtp)
+            let updated = try await authService.verifyEmailChangeOtp(email: newEmail.trimmingCharacters(in: .whitespacesAndNewlines), token: trimmedOtp)
             currentUser = updated
             isActionProcessing = false
             operationSuccess = "邮箱修改成功"
             return true
         } catch {
             isActionProcessing = false
-            operationError = error.localizedDescription
+            operationError = friendlyErrorMessage(error)
             return false
         }
     }
@@ -366,8 +435,8 @@ public final class AuthStore {
             operationError = "请输入验证码"
             return false
         }
-        guard trimmedOtp.count >= 6 && trimmedOtp.count <= 8 else {
-            operationError = "验证码格式不正确"
+        guard trimmedOtp.count == 8, trimmedOtp.allSatisfy(\.isNumber) else {
+            operationError = "请输入 8 位验证码"
             return false
         }
 
@@ -376,13 +445,16 @@ public final class AuthStore {
         operationSuccess = nil
 
         do {
-            try await authService.verifyPasswordResetOtp(email: email, token: trimmedOtp)
+            try await authService.verifyPasswordResetOtp(email: email.trimmingCharacters(in: .whitespacesAndNewlines), token: trimmedOtp)
+            if let refreshedUser = try? await authService.currentSessionUser() {
+                currentUser = refreshedUser
+            }
             isActionProcessing = false
-            operationSuccess = "验证码核验通过"
+            operationSuccess = "验证成功"
             return true
         } catch {
             isActionProcessing = false
-            operationError = error.localizedDescription
+            operationError = friendlyErrorMessage(error)
             return false
         }
     }
@@ -410,7 +482,7 @@ public final class AuthStore {
             return true
         } catch {
             isActionProcessing = false
-            operationError = error.localizedDescription
+            operationError = friendlyErrorMessage(error)
             return false
         }
     }
@@ -436,19 +508,22 @@ public final class AuthStore {
             // 物理删除成功后本地核清理
             try? await AuthLocalStorage.shared.clearSession()
             try? await LearningLocalStorage.shared.clearAllData()
+            NotificationCenter.default.post(name: Notification.Name("NemoAccountSessionCleared"), object: nil)
             currentUser = nil
             currentStage = .welcome
+            needsProfileSetup = false
+            needsCloudRestorePrompt = false
             isActionProcessing = false
-            operationSuccess = "账户已成功注销"
+            operationSuccess = "账号已成功销毁"
             return true
         } catch {
             isActionProcessing = false
-            operationError = error.localizedDescription
+            operationError = friendlyErrorMessage(error)
             return false
         }
     }
 
-    /// 更新用户头像
+    /// 更新用户头像（预设协议或远程 URL）
     @discardableResult
     public func updateAvatar(avatarUrl: String) async -> Bool {
         guard !isActionProcessing else {
@@ -476,9 +551,45 @@ public final class AuthStore {
             return true
         } catch {
             isActionProcessing = false
-            operationError = error.localizedDescription
+            operationError = friendlyErrorMessage(error)
             return false
         }
+    }
+
+    /// 上传用户头像二进制数据至云端存储并同步资料
+    @discardableResult
+    public func uploadAvatar(imageData: Data) async -> Bool {
+        guard !isActionProcessing else {
+            operationError = "操作正在进行中，请稍候"
+            return false
+        }
+        isActionProcessing = true
+        operationError = nil
+        operationSuccess = nil
+
+        do {
+            let updated = try await authService.uploadAvatar(imageData: imageData)
+            currentUser = updated
+            isActionProcessing = false
+            operationSuccess = "头像上传成功"
+            return true
+        } catch {
+            isActionProcessing = false
+            operationError = friendlyErrorMessage(error)
+            return false
+        }
+    }
+
+    private func friendlyErrorMessage(_ error: Error) -> String {
+        let desc = error.localizedDescription
+        let lower = desc.lowercased()
+        if lower.contains("rate limit") {
+            return "邮件发送过于频繁，请稍后再试"
+        }
+        if lower.contains("bearer token") {
+            return "登录状态已过期或网络异常，请重新登录后再尝试此操作。"
+        }
+        return desc
     }
 
     /// 退出登录并执行单用户模式核清理
@@ -500,10 +611,13 @@ public final class AuthStore {
 
         // 3. 本地单用户学习进度与卡片彻底抹除
         try? await LearningLocalStorage.shared.clearAllData()
+        NotificationCenter.default.post(name: Notification.Name("NemoAccountSessionCleared"), object: nil)
 
         // 4. 内存认证状态彻底清空
         currentUser = nil
         currentStage = .welcome
+        needsProfileSetup = false
+        needsCloudRestorePrompt = false
         isSessionResolved = true
         isActionProcessing = false
         operationSuccess = "已安全退出登录"
@@ -515,11 +629,11 @@ public final class AuthStore {
 public extension AuthStore {
     /// 是否满足进入主界面的放行条件
     var shouldShowMainInterface: Bool {
-        isSessionResolved && isLoggedIn
+        isSessionResolved && isLoggedIn && !isPasswordResetInProgress
     }
 
     /// 是否应展示登录/注册认证阻断界面
     var shouldShowAuthentication: Bool {
-        isSessionResolved && !isLoggedIn
+        isSessionResolved && (!isLoggedIn || isPasswordResetInProgress)
     }
 }

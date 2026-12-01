@@ -257,7 +257,7 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
             throw NSError(domain: "SupabaseAuthError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
         }
 
-        let updatedUser = parseUser(from: data, fallbackNickname: newUsername)
+        let updatedUser = parseUser(from: data, fallbackNickname: newUsername, fallbackToken: savedSession.accessToken)
         try? await localStorage.updateCurrentUser(updatedUser)
         await notifyAuthStateChanged(updatedUser)
         return updatedUser
@@ -339,7 +339,8 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
             return authSession.user
         }
 
-        let updatedUser = parseUser(from: data)
+        let savedToken = await localStorage.loadSession()?.accessToken ?? ""
+        let updatedUser = parseUser(from: data, fallbackToken: savedToken)
         try? await localStorage.updateCurrentUser(updatedUser)
         await notifyAuthStateChanged(updatedUser)
         return updatedUser
@@ -557,10 +558,52 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
             throw NSError(domain: "SupabaseAuthError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
         }
 
-        let updatedUser = parseUser(from: data)
+        let updatedUser = parseUser(from: data, fallbackToken: savedSession.accessToken)
         try? await localStorage.updateCurrentUser(updatedUser)
         await notifyAuthStateChanged(updatedUser)
         return updatedUser
+    }
+
+    public func uploadAvatar(imageData: Data) async throws -> User {
+        guard let savedSession = await localStorage.loadSession() else {
+            throw NSError(domain: "SupabaseAuthError", code: 401, userInfo: [NSLocalizedDescriptionKey: "用户未登录"])
+        }
+        guard !imageData.isEmpty else {
+            throw NSError(domain: "SupabaseStorageError", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的图片数据"])
+        }
+        let maxBytes = 20 * 1024 * 1024
+        guard imageData.count <= maxBytes else {
+            throw NSError(domain: "SupabaseStorageError", code: 413, userInfo: [NSLocalizedDescriptionKey: "图片大小超过 20MB 限制"])
+        }
+
+        let storageBase = baseUrl.replacingOccurrences(of: "/auth/v1", with: "/storage/v1")
+        let objectPath = "avatars/\(savedSession.user.id).jpg"
+        guard let uploadUrl = URL(string: "\(storageBase)/object/\(objectPath)") else {
+            throw URLError(.badURL)
+        }
+
+        var request = URLRequest(url: uploadUrl)
+        request.httpMethod = "POST"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(savedSession.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        request.setValue("true", forHTTPHeaderField: "x-upsert")
+        request.timeoutInterval = 30
+        request.httpBody = imageData
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if !(200...299).contains(httpResponse.statusCode) {
+            let errorMsg = parseErrorMessage(from: data) ?? "头像上传失败"
+            throw NSError(domain: "SupabaseStorageError", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+        }
+
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let publicUrl = "\(storageBase)/object/public/\(objectPath)?t=\(timestamp)"
+        return try await updateAvatarUrl(avatarUrl: publicUrl)
     }
 
     // MARK: - 凭证刷新与 In-Flight 去重
@@ -693,9 +736,12 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
 
         var isNewUser = false
         if let createdAtString = dict["created_at"] as? String {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let createdDate = formatter.date(from: createdAtString) {
+            let fractionalFormatter = ISO8601DateFormatter()
+            fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let standardFormatter = ISO8601DateFormatter()
+            standardFormatter.formatOptions = [.withInternetDateTime]
+
+            if let createdDate = fractionalFormatter.date(from: createdAtString) ?? standardFormatter.date(from: createdAtString) {
                 isNewUser = abs(createdDate.timeIntervalSinceNow) < 120
             }
         }
@@ -712,12 +758,12 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
         )
     }
 
-    private func parseUser(from data: Data, fallbackNickname: String? = nil) -> User {
+    private func parseUser(from data: Data, fallbackNickname: String? = nil, fallbackToken: String = "") -> User {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let userDict = json["user"] as? [String: Any] ?? json
-            return parseUser(fromDict: userDict, fallbackNickname: fallbackNickname)
+            return parseUser(fromDict: userDict, fallbackNickname: fallbackNickname, fallbackToken: fallbackToken)
         }
-        return User(id: UUID().uuidString, username: fallbackNickname ?? "Nemo 用户", isNewUser: true)
+        return User(id: UUID().uuidString, username: fallbackNickname ?? "Nemo 用户", sessionToken: fallbackToken, isNewUser: true)
     }
 
     private func parseErrorMessage(from data: Data) -> String? {

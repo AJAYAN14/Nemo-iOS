@@ -2,6 +2,11 @@ import SwiftUI
 
 /// 登录表单视图
 public struct LoginFormView: View {
+    private enum Field: Hashable {
+        case email
+        case password
+    }
+
     @Binding public var email: String
     @Binding public var password: String
     @Binding public var isPasswordVisible: Bool
@@ -13,7 +18,7 @@ public struct LoginFormView: View {
     public var onForgotPassword: () -> Void
     public var onGoogleLogin: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var focusedField: Field?
 
     public init(
         email: Binding<String>,
@@ -39,65 +44,34 @@ public struct LoginFormView: View {
         self.onGoogleLogin = onGoogleLogin
     }
 
-    private var isDark: Bool {
-        colorScheme == .dark
-    }
-
-    private var titleTextColor: Color {
-        isDark ? .white : Color(red: 0.06, green: 0.09, blue: 0.16)
-    }
-
-    private var descTextColor: Color {
-        isDark ? Color.white.opacity(0.60) : Color(red: 0.39, green: 0.45, blue: 0.55)
-    }
-
-    private var capsuleBg: Color {
-        isDark ? Color.white.opacity(0.10) : Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.06)
-    }
-
-    private var capsuleTextColor: Color {
-        isDark ? Color(red: 0.49, green: 0.83, blue: 0.99) : Color(red: 0.14, green: 0.39, blue: 0.92)
-    }
-
-    private var secondaryButtonBg: Color {
-        isDark ? Color.white.opacity(0.08) : Color.white
-    }
-
-    private var secondaryButtonTextColor: Color {
-        isDark ? Color.white.opacity(0.90) : Color(red: 0.12, green: 0.16, blue: 0.24)
-    }
-
-    private var dividerColor: Color {
-        isDark ? Color.white.opacity(0.10) : Color(red: 0.88, green: 0.91, blue: 0.94)
-    }
-
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 标题行：左侧标题与副标题，右侧【去注册】胶囊切换
-            HStack(alignment: .center) {
+            // 标题行：左侧标题与副标题，右侧【去注册】磨砂液态玻璃胶囊
+            HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("欢迎回来")
                         .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(titleTextColor)
+                        .foregroundStyle(.primary)
                         .tracking(-0.5)
 
                     Text("使用邮箱密码或 Google 账号继续")
                         .font(.system(size: 13))
-                        .foregroundStyle(descTextColor)
+                        .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
-                Button(action: onNavigateToRegister) {
+                NemoFrostedGlassButton(
+                    shape: Capsule(),
+                    isEnabled: !isLoading,
+                    action: onNavigateToRegister
+                ) {
                     Text("去注册")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(capsuleTextColor)
+                        .foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .background(capsuleBg)
-                        .clipShape(Capsule())
                 }
-                .buttonStyle(NemoPressableButtonStyle())
             }
 
             Spacer().frame(height: 24)
@@ -107,22 +81,32 @@ public struct LoginFormView: View {
                 AuthTextField(
                     text: $email,
                     placeholder: "电子邮箱地址",
-                    systemImage: "envelope",
+                    systemImage: "envelope.fill",
                     isError: emailError,
+                    isEnabled: !isLoading,
                     keyboardType: .emailAddress,
-                    textContentType: .emailAddress
+                    textContentType: .emailAddress,
+                    submitLabel: .next,
+                    onSubmit: { focusedField = .password }
                 )
+                .focused($focusedField, equals: .email)
 
                 AuthTextField(
                     text: $password,
                     placeholder: "输入登录密码",
-                    systemImage: "lock",
+                    systemImage: "lock.fill",
                     isSecure: true,
                     isPasswordVisible: $isPasswordVisible,
                     isError: passwordError,
+                    isEnabled: !isLoading,
                     textContentType: .password,
-                    onSubmit: onLogin
+                    submitLabel: .done,
+                    onSubmit: {
+                        focusedField = nil
+                        onLogin()
+                    }
                 )
+                .focused($focusedField, equals: .password)
             }
 
             Spacer().frame(height: 16)
@@ -135,30 +119,36 @@ public struct LoginFormView: View {
                 let rightWidth = totalAvailableWidth * (1.35 / 2.35)
 
                 HStack(spacing: spacing) {
-                    // 左侧：忘记密码 (权重 1.0)
-                    Button(action: onForgotPassword) {
+                    NemoFrostedGlassButton(
+                        shape: RoundedRectangle(cornerRadius: 15, style: .continuous),
+                        isEnabled: !isLoading,
+                        action: {
+                            focusedField = nil
+                            onForgotPassword()
+                        }
+                    ) {
                         Text("忘记密码")
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(secondaryButtonTextColor)
+                            .foregroundStyle(.primary.opacity(0.9))
                             .frame(maxWidth: .infinity)
                             .frame(height: 52)
-                            .background(secondaryButtonBg)
-                            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                    .stroke(isDark ? Color.white.opacity(0.10) : Color(red: 0.88, green: 0.91, blue: 0.94), lineWidth: 1)
-                            )
                     }
-                    .buttonStyle(NemoPressableButtonStyle())
                     .frame(width: leftWidth)
 
-                    // 右侧：立即登录 > (权重 1.35)
-                    Button(action: onLogin) {
+                    NemoColoredGlassButton(
+                        cornerRadius: 15,
+                        height: 52,
+                        isEnabled: !isLoading,
+                        action: {
+                            focusedField = nil
+                            onLogin()
+                        }
+                    ) {
                         HStack(spacing: 4) {
                             if isLoading {
                                 ProgressView()
                                     .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                    .frame(width: 18, height: 18)
+                                    .frame(width: 20, height: 20)
                             } else {
                                 Text("立即登录")
                                     .font(.system(size: 15, weight: .semibold))
@@ -169,58 +159,41 @@ public struct LoginFormView: View {
                                     .foregroundStyle(.white)
                             }
                         }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .background(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.15, green: 0.39, blue: 0.96),
-                                    Color(red: 0.08, green: 0.32, blue: 0.90)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                        .shadow(
-                            color: Color(red: 0.15, green: 0.39, blue: 0.96).opacity(0.35),
-                            radius: 10,
-                            x: 0,
-                            y: 3
-                        )
                     }
-                    .buttonStyle(NemoPressableButtonStyle())
                     .frame(width: rightWidth)
-                    .disabled(isLoading)
                 }
+                .nemoGlassContainer(spacing: spacing)
             }
             .frame(height: 52)
 
-            Spacer().frame(height: 16)
+            Spacer().frame(height: 14)
 
             // 分割线「或」
             HStack(spacing: 14) {
                 Rectangle()
-                    .fill(dividerColor)
+                    .fill(Color.primary.opacity(0.12))
                     .frame(height: 1)
 
                 Text("或")
                     .font(.system(size: 12))
-                    .foregroundStyle(descTextColor)
+                    .foregroundStyle(.secondary)
 
                 Rectangle()
-                    .fill(dividerColor)
+                    .fill(Color.primary.opacity(0.12))
                     .frame(height: 1)
             }
             .padding(.vertical, 4)
 
-            Spacer().frame(height: 16)
+            Spacer().frame(height: 14)
 
             // Google 快捷登录按钮
             GoogleLoginButton(
                 title: "使用 Google 账号登录",
-                isLoading: false,
-                action: onGoogleLogin
+                isLoading: isLoading,
+                action: {
+                    focusedField = nil
+                    onGoogleLogin()
+                }
             )
         }
         .padding(.horizontal, 28)

@@ -1,88 +1,138 @@
 import SwiftUI
+#if canImport(UIKit) && canImport(WebKit)
+import UIKit
+import WebKit
+#endif
 
-/// 顶部装饰性假名天幕波纹视图
+/// 顶部装饰性假名流动天幕视图（通过 WKWebView WebGL 2 1:1 渲染同款着色器）
 public struct KanaWaveHeaderView: View {
-    @State private var phase: CGFloat = 0
+    public var fadeColor: Color?
 
-    private let kanaSymbols: [(char: String, x: CGFloat, y: CGFloat, size: CGFloat, opacity: Double)] = [
-        ("あ", 0.15, 0.22, 28, 0.25),
-        ("い", 0.82, 0.18, 22, 0.20),
-        ("う", 0.45, 0.35, 26, 0.18),
-        ("え", 0.28, 0.65, 34, 0.15),
-        ("お", 0.75, 0.55, 30, 0.22),
-        ("カ", 0.88, 0.82, 24, 0.18),
-        ("シ", 0.12, 0.88, 26, 0.16),
-        ("タ", 0.58, 0.78, 32, 0.12),
-        ("の", 0.38, 0.15, 20, 0.25),
-        ("波", 0.62, 0.32, 38, 0.14)
-    ]
+    @Environment(\.colorScheme) private var colorScheme
 
-    public init() {}
+    public init(fadeColor: Color? = nil) {
+        self.fadeColor = fadeColor
+    }
+
+    private var isDark: Bool {
+        colorScheme == .dark
+    }
+
+    private var resolvedFadeHex: String {
+        if let fadeColor {
+            #if canImport(UIKit)
+            let traits = UITraitCollection(userInterfaceStyle: isDark ? .dark : .light)
+            let uiColor = UIColor(fadeColor).resolvedColor(with: traits)
+            var r: CGFloat = 0
+            var g: CGFloat = 0
+            var b: CGFloat = 0
+            var a: CGFloat = 0
+            if uiColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                let ri = Int(round(min(max(r, 0), 1) * 255))
+                let gi = Int(round(min(max(g, 0), 1) * 255))
+                let bi = Int(round(min(max(b, 0), 1) * 255))
+                return String(format: "#%02x%02x%02x", ri, gi, bi)
+            }
+            #endif
+        }
+        return isDark ? "#0d0c11" : "#f7f9fc"
+    }
 
     public var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            ZStack {
-                // 弥散环境光晕背景
-                RadialGradient(
-                    gradient: Gradient(colors: [
-                        Color(red: 0.14, green: 0.38, blue: 0.96).opacity(0.35),
-                        Color(red: 0.08, green: 0.15, blue: 0.45).opacity(0.15),
-                        Color.clear
-                    ]),
-                    center: .top,
-                    startRadius: 20,
-                    endRadius: size.width * 0.85
-                )
+        #if canImport(UIKit) && canImport(WebKit)
+        KanaWaveWebView(isDark: isDark, fadeHex: resolvedFadeHex)
+        #else
+        Color.clear
+        #endif
+    }
+}
 
-                // 假名字形沉浸分布
-                ForEach(0..<kanaSymbols.count, id: \.self) { idx in
-                    let item = kanaSymbols[idx]
-                    Text(item.char)
-                        .font(.system(size: item.size, weight: .light, design: .serif))
-                        .foregroundStyle(.white.opacity(item.opacity))
-                        .position(x: size.width * item.x, y: size.height * item.y)
-                }
+#if canImport(UIKit) && canImport(WebKit)
 
-                // 波纹曲线层
-                Canvas { context, canvasSize in
-                    var path = Path()
-                    let width = canvasSize.width
-                    let height = canvasSize.height
-                    let midY = height * 0.75
+private struct KanaWaveWebView: UIViewRepresentable {
+    let isDark: Bool
+    let fadeHex: String
 
-                    path.move(to: CGPoint(x: 0, y: height))
-                    path.addLine(to: CGPoint(x: 0, y: midY))
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isDark: isDark, fadeHex: fadeHex)
+    }
 
-                    let step: CGFloat = 8
-                    for x in stride(from: 0, through: width, by: step) {
-                        let relativeX = x / 60
-                        let y = midY + sin(relativeX + phase) * 12 + cos(relativeX * 0.5 + phase * 0.7) * 8
-                        path.addLine(to: CGPoint(x: x, y: y))
-                    }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.suppressesIncrementalRendering = false
 
-                    path.addLine(to: CGPoint(x: width, y: height))
-                    path.closeSubpath()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.underPageBackgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        webView.scrollView.showsVerticalScrollIndicator = false
+        webView.scrollView.showsHorizontalScrollIndicator = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.navigationDelegate = context.coordinator
+        webView.alpha = 0
 
-                    context.fill(
-                        path,
-                        with: .linearGradient(
-                            Gradient(colors: [
-                                Color(red: 0.15, green: 0.40, blue: 0.95).opacity(0.18),
-                                Color.clear
-                            ]),
-                            startPoint: CGPoint(x: width * 0.5, y: midY - 20),
-                            endPoint: CGPoint(x: width * 0.5, y: height)
-                        )
-                    )
-                }
+        if let html = Self.loadKanaWaveHTML() {
+            webView.loadHTMLString(html, baseURL: nil)
+        }
+
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.isDark = isDark
+        context.coordinator.fadeHex = fadeHex
+        context.coordinator.applyTheme(on: uiView)
+    }
+
+    private static func loadKanaWaveHTML() -> String? {
+        let candidateURL =
+            Bundle.main.url(forResource: "kana_wave", withExtension: "html")
+            ?? Bundle.main.url(forResource: "kana_wave", withExtension: "html", subdirectory: "Shaders")
+            ?? Bundle.main.url(forResource: "kana_wave", withExtension: "html", subdirectory: "Resources/Shaders")
+
+        guard let url = candidateURL else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var isDark: Bool
+        var fadeHex: String
+        private var isLoaded: Bool = false
+
+        init(isDark: Bool, fadeHex: String) {
+            self.isDark = isDark
+            self.fadeHex = fadeHex
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            isLoaded = true
+            applyTheme(on: webView)
+            UIView.animate(withDuration: 0.25) {
+                webView.alpha = 1
             }
         }
-        .allowsHitTesting(false)
-        .onAppear {
-            withAnimation(.linear(duration: 8).repeatForever(autoreverses: false)) {
-                phase = .pi * 2
+
+        func applyTheme(on webView: WKWebView) {
+            guard isLoaded else { return }
+            let fadeGradient = Self.makeFadeGradient(hex: fadeHex)
+            let script = "if (window.setTheme) window.setTheme(\(isDark ? "true" : "false"), null, '\(fadeGradient)');"
+            webView.evaluateJavaScript(script, completionHandler: nil)
+        }
+
+        private static func makeFadeGradient(hex: String) -> String {
+            let clean = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+            guard clean.count == 6, let value = UInt32(clean, radix: 16) else {
+                return "linear-gradient(to bottom, rgba(13,12,17,0) 0%, #0d0c11 100%)"
             }
+            let r = (value >> 16) & 0xFF
+            let g = (value >> 8) & 0xFF
+            let b = value & 0xFF
+            return "linear-gradient(to bottom, rgba(\(r),\(g),\(b),0) 0%, #\(clean) 100%)"
         }
     }
 }
+
+#endif

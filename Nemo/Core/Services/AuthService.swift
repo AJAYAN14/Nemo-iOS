@@ -45,4 +45,7 @@ public protocol AuthService: Sendable {
 
     /// 更新头像 URL 或预设头像协议路径
     func updateAvatarUrl(avatarUrl: String) async throws -> User
+
+    /// 上传头像图片二进制数据至云端存储并更新用户资料
+    func uploadAvatar(imageData: Data) async throws -> User
 }

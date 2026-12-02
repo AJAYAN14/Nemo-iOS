@@ -84,6 +84,9 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
         }
 
         if !savedSession.isExpired {
+            Task { [weak self] in
+                await self?.syncRemoteUserProfileIfNeeded(session: savedSession)
+            }
             return savedSession.user
         }
 
@@ -710,6 +713,9 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
         let email = dict["email"] as? String
 
         let meta = dict["user_metadata"] as? [String: Any] ?? [:]
+        let identities = dict["identities"] as? [[String: Any]] ?? []
+        let prioritizedIdentityData = prioritizedIdentityDataList(from: identities)
+
         var nickname = fallbackNickname
         if let nick = meta["nickname"] as? String, !nick.isEmpty {
             nickname = nick
@@ -717,6 +723,8 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
             nickname = fullName
         } else if let name = meta["name"] as? String, !name.isEmpty {
             nickname = name
+        } else if let identityName = firstNonEmptyString(in: prioritizedIdentityData, keys: ["full_name", "name"]) {
+            nickname = identityName
         } else if nickname == nil || nickname?.isEmpty == true {
             nickname = email?.components(separatedBy: "@").first ?? "Nemo 用户"
         }
@@ -728,9 +736,10 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
             avatarUrl = url
         } else if let pic = meta["picture"] as? String, !pic.isEmpty {
             avatarUrl = pic
+        } else if let identityAvatar = firstNonEmptyString(in: prioritizedIdentityData, keys: ["avatar_url", "picture", "avatar"]) {
+            avatarUrl = identityAvatar
         }
 
-        let identities = dict["identities"] as? [[String: Any]] ?? []
         let hasGoogleLinked = identities.contains { ($0["provider"] as? String) == "google" }
         let isOnlyGoogle = (identities.count == 1) && hasGoogleLinked
 
@@ -773,6 +782,53 @@ public final class SupabaseAuthService: AuthService, @unchecked Sendable {
         if let msg = json["msg"] as? String { return msg }
         if let errorDesc = json["error_description"] as? String { return errorDesc }
         if let message = json["message"] as? String { return message }
+        return nil
+    }
+
+    private func syncRemoteUserProfileIfNeeded(session savedSession: AuthSession) async {
+        guard !savedSession.accessToken.isEmpty,
+              let url = URL(string: "\(baseUrl)/user") else {
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(savedSession.accessToken)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 15
+
+        guard let (data, response) = try? await session.data(for: request),
+              let httpResponse = response as? HTTPURLResponse,
+              httpResponse.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+
+        var remoteUser = parseUser(fromDict: json, fallbackToken: savedSession.accessToken)
+        remoteUser.isNewUser = savedSession.user.isNewUser
+
+        guard remoteUser != savedSession.user else { return }
+        try? await localStorage.updateCurrentUser(remoteUser)
+        await notifyAuthStateChanged(remoteUser)
+    }
+
+    private func prioritizedIdentityDataList(from identities: [[String: Any]]) -> [[String: Any]] {
+        let googleFirst = identities.sorted { lhs, rhs in
+            let lhsIsGoogle = (lhs["provider"] as? String) == "google"
+            let rhsIsGoogle = (rhs["provider"] as? String) == "google"
+            return lhsIsGoogle && !rhsIsGoogle
+        }
+        return googleFirst.compactMap { $0["identity_data"] as? [String: Any] }
+    }
+
+    private func firstNonEmptyString(in dictionaries: [[String: Any]], keys: [String]) -> String? {
+        for dict in dictionaries {
+            for key in keys {
+                if let value = dict[key] as? String, !value.isEmpty {
+                    return value
+                }
+            }
+        }
         return nil
     }
 

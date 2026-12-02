@@ -34,6 +34,7 @@ public struct SettingsHomeView: View {
 
     @State private var showRandomConfirmAlert: Bool = false
     @State private var pendingRandomValue: Bool = LearningPreferencesConfig.Defaults.isRandomNewContentEnabled
+    @State private var displayStore = LearningDisplaySettingsStore.shared
     @State private var toastMessage: String? = nil
     @State private var toastTask: Task<Void, Never>? = nil
 
@@ -353,7 +354,32 @@ public struct SettingsHomeView: View {
                     showRandomConfirmAlert = true
                 }
 
-                // 5. 记忆算法配置
+                // 5. 学习界面排版
+                NavigationLink {
+                    LearningDisplaySettingsView()
+                } label: {
+                    HStack(spacing: 12) {
+                        NemoSettingIcon(systemName: "textformat.size", tint: .blue, size: 28, cornerRadius: 7)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("学习界面排版")
+                                .font(.body)
+                                .foregroundStyle(.primary)
+
+                            Text(
+                                displayStore.settings.isDefault
+                                    ? "字号、字重、行距与字体风格（默认）"
+                                    : String(format: "整体缩放 %.2fx · 已自定义排版", displayStore.settings.globalFontScale)
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+                    }
+                }
+
+                // 6. 记忆算法配置
                 NavigationLink {
                     MemoryAlgorithmSettingsView()
                 } label: {

@@ -46,7 +46,7 @@ public struct LearningSessionView: View {
 
     public var body: some View {
         ZStack(alignment: .bottom) {
-            Color.nemoGroupedBackground
+            Color(uiColor: .systemBackground)
                 .ignoresSafeArea()
 
             if store.isSessionFinished, let stats = store.stats {
@@ -99,7 +99,7 @@ public struct LearningSessionView: View {
             } else {
                 VStack(spacing: 0) {
                     if store.mode == .word, let word = store.currentWord {
-                        SRSLearningCardView(
+                        SRSWordCardView(
                             word: word,
                             isAnswerShown: store.isAnswerShown,
                             badgeType: store.currentBadgeType,
@@ -176,21 +176,21 @@ public struct LearningSessionView: View {
                                 store.submitRating(quality)
                             }
                         )
-                        .padding(.bottom, deviceBottomSafeAreaInset)
+                        .padding(.bottom, 8)
                         .background(
                             LinearGradient(
                                 colors: [
-                                    Color.nemoGroupedBackground.opacity(0),
-                                    Color.nemoGroupedBackground.opacity(0.85),
-                                    Color.nemoGroupedBackground
+                                    Color(uiColor: .systemBackground).opacity(0),
+                                    Color(uiColor: .systemBackground).opacity(0.85),
+                                    Color(uiColor: .systemBackground)
                                 ],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
+                            .ignoresSafeArea(edges: .bottom)
                         )
                     }
                 }
-                .ignoresSafeArea(.container, edges: .bottom)
             }
 
             // 顶部通知横幅

@@ -167,5 +167,57 @@ public struct AuthRemediationTests {
                 expectFalse(testUser.id.hasPrefix("google_") && testUser.id.count == 15, "绝不能使用伪造的截断假 ID")
             }
         ))
+
+        TestRegistry.shared.register(TestCase(
+            id: "AUTH-006",
+            name: "Google 头像与昵称解析及 identities 兜底提取",
+            tier: "Tier1",
+            action: {
+                let authService = SupabaseAuthService.shared
+
+                // 1. user_metadata 包含 avatar_url / picture 场景
+                let metaDict: [String: Any] = [
+                    "id": "u_google_meta",
+                    "email": "learner@gmail.com",
+                    "user_metadata": [
+                        "full_name": "Nemo Learner",
+                        "picture": "https://lh3.googleusercontent.com/a/default-picture"
+                    ],
+                    "identities": [
+                        ["provider": "google", "identity_data": ["avatar_url": "https://lh3.googleusercontent.com/a/identity-pic"]]
+                    ]
+                ]
+                let metaUser = authService.parseUser(fromDict: metaDict, fallbackToken: "tok")
+                expectEqual(metaUser.username, "Nemo Learner", "应优先提取 user_metadata 昵称")
+                expectEqual(metaUser.avatarUrl, "https://lh3.googleusercontent.com/a/default-picture", "应提取 user_metadata.picture 作为谷歌头像")
+                expectTrue(metaUser.hasGoogleLinked, "应识别 Google 绑定状态")
+                expectTrue(metaUser.isOnlyGoogleIdentity, "单一 Google 身份应标记为 isOnlyGoogleIdentity")
+
+                // 2. user_metadata 缺失头像与昵称时，从 identities[].identity_data 兜底
+                let fallbackDict: [String: Any] = [
+                    "id": "u_google_fallback",
+                    "email": "fallback@gmail.com",
+                    "user_metadata": [:],
+                    "identities": [
+                        [
+                            "provider": "email",
+                            "identity_data": ["avatar_url": "https://cdn.nemo.jp/email.png"]
+                        ],
+                        [
+                            "provider": "google",
+                            "identity_data": [
+                                "full_name": "Google Identity Name",
+                                "avatar_url": "https://lh3.googleusercontent.com/a/google-identity-avatar"
+                            ]
+                        ]
+                    ]
+                ]
+                let fallbackUser = authService.parseUser(fromDict: fallbackDict, fallbackToken: "tok")
+                expectEqual(fallbackUser.username, "Google Identity Name", "缺失 user_metadata 时应从 google identity_data 兜底提取昵称")
+                expectEqual(fallbackUser.avatarUrl, "https://lh3.googleusercontent.com/a/google-identity-avatar", "缺失 user_metadata 时应优先从 google identity_data 兜底提取头像")
+                expectTrue(fallbackUser.hasGoogleLinked, "应识别 Google 绑定状态")
+                expectFalse(fallbackUser.isOnlyGoogleIdentity, "多身份绑定不应标记为仅 Google 身份")
+            }
+        ))
     }
 }

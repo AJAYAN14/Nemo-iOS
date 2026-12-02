@@ -9,6 +9,9 @@ import SwiftUI
 ///
 /// 承载每日学习打卡状态、核心指标便当盒看板（Bento Grid）以及多维日语学习资源入口。
 public struct LearningHomeView: View {
+    @Environment(AuthStore.self) private var authStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     @State private var store = LearningHomeStore()
 
     // 监听持久化设置项
@@ -16,10 +19,16 @@ public struct LearningHomeView: View {
     @AppStorage(LearningPreferencesConfig.Keys.dailyGrammarGoal) private var storedGrammarGoal: Int = LearningPreferencesConfig.Defaults.dailyGrammarGoal
     @AppStorage(LearningPreferencesConfig.Keys.learningDayResetHour) private var storedResetHour: Int = LearningPreferencesConfig.Defaults.learningDayResetHour
 
-    @State private var username: String = "Nemo"
     @State private var navigateToSession: Bool = false
+    @State private var navigateToAccountManagement: Bool = false
+    @State private var isAccountModalPresented: Bool = false
 
     public init() {}
+
+    private var displayUsername: String {
+        let name = authStore.currentUser?.username.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "Nemo" : name
+    }
 
     /// 根据当前时段动态生成的副标题问候语
     private var subGreeting: String {
@@ -89,13 +98,19 @@ public struct LearningHomeView: View {
                 dailyGoal: store.currentGoal
             )
         }
+        .navigationDestination(isPresented: $navigateToAccountManagement) {
+            AccountManagementView()
+        }
+        .sheet(isPresented: $isAccountModalPresented) {
+            AccountManagementView(isModalMode: true)
+        }
     }
 
     // MARK: - 顶部问候栏
     private var greetingHeaderSection: some View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Hi, \(username) さん")
+                Text("Hi, \(displayUsername) さん")
                     .font(.system(.title2, design: .serif, weight: .heavy))
                     .foregroundStyle(.primary)
 
@@ -106,22 +121,25 @@ public struct LearningHomeView: View {
 
             Spacer()
 
-            // 用户头像
-            ZStack {
-                Circle()
-                    .fill(store.primaryModeColor.opacity(0.15))
-                    .frame(width: 44, height: 44)
-
-                Image(systemName: "person.crop.circle.fill")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 40, height: 40)
-                    .foregroundStyle(store.primaryModeColor)
+            Button {
+                if horizontalSizeClass == .regular {
+                    isAccountModalPresented = true
+                } else {
+                    navigateToAccountManagement = true
+                }
+            } label: {
+                NemoAvatarView(
+                    username: displayUsername,
+                    avatarUrl: authStore.currentUser?.avatarUrl,
+                    size: 44
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1.5)
+                )
             }
-            .overlay(
-                Circle()
-                    .strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1.5)
-            )
+            .buttonStyle(.nemoPressable)
+            .accessibilityLabel("账户管理")
         }
         .padding(.horizontal, 2)
     }
@@ -415,4 +433,5 @@ public struct LearningHomeView: View {
     NavigationStack {
         LearningHomeView()
     }
+    .environment(AuthStore())
 }

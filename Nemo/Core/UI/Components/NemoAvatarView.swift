@@ -1,4 +1,101 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+/// 远程头像内存与磁盘缓存加载器
+@MainActor
+private enum NemoAvatarImageLoader {
+    #if canImport(UIKit)
+    private static let memoryCache: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 100
+        return cache
+    }()
+    #elseif canImport(AppKit)
+    private static let memoryCache: NSCache<NSURL, NSImage> = {
+        let cache = NSCache<NSURL, NSImage>()
+        cache.countLimit = 100
+        return cache
+    }()
+    #endif
+
+    private static let urlCache = URLCache(
+        memoryCapacity: 20 * 1024 * 1024,
+        diskCapacity: 100 * 1024 * 1024,
+        diskPath: "NemoAvatarCache"
+    )
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = urlCache
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.timeoutIntervalForRequest = 15
+        return URLSession(configuration: config)
+    }()
+
+    static func cachedImage(for url: URL) -> Image? {
+        #if canImport(UIKit)
+        if let mem = memoryCache.object(forKey: url as NSURL) {
+            return Image(uiImage: mem)
+        }
+        if let cached = urlCache.cachedResponse(for: URLRequest(url: url)),
+           let uiImage = UIImage(data: cached.data) {
+            memoryCache.setObject(uiImage, forKey: url as NSURL)
+            return Image(uiImage: uiImage)
+        }
+        #elseif canImport(AppKit)
+        if let mem = memoryCache.object(forKey: url as NSURL) {
+            return Image(nsImage: mem)
+        }
+        if let cached = urlCache.cachedResponse(for: URLRequest(url: url)),
+           let nsImage = NSImage(data: cached.data) {
+            memoryCache.setObject(nsImage, forKey: url as NSURL)
+            return Image(nsImage: nsImage)
+        }
+        #endif
+        return nil
+    }
+
+    static func loadImage(from url: URL) async -> Image? {
+        if let cached = cachedImage(for: url) {
+            return cached
+        }
+
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 15
+
+        guard let (data, response) = try? await session.data(for: request),
+              let httpResponse = response as? HTTPURLResponse,
+              (200...299).contains(httpResponse.statusCode),
+              !data.isEmpty else {
+            return nil
+        }
+
+        #if canImport(UIKit)
+        guard let uiImage = UIImage(data: data) else { return nil }
+        memoryCache.setObject(uiImage, forKey: url as NSURL)
+        urlCache.storeCachedResponse(
+            CachedURLResponse(response: response, data: data, storagePolicy: .allowed),
+            for: URLRequest(url: url)
+        )
+        return Image(uiImage: uiImage)
+        #elseif canImport(AppKit)
+        guard let nsImage = NSImage(data: data) else { return nil }
+        memoryCache.setObject(nsImage, forKey: url as NSURL)
+        urlCache.storeCachedResponse(
+            CachedURLResponse(response: response, data: data, storagePolicy: .allowed),
+            for: URLRequest(url: url)
+        )
+        return Image(nsImage: nsImage)
+        #else
+        return nil
+        #endif
+    }
+}
 
 /// 预设渐变头像描述模型
 public struct NemoPresetAvatar: Identifiable, Hashable {
@@ -72,6 +169,9 @@ public struct NemoAvatarView: View {
     public let showEditBadge: Bool
     public let editBadgeSystemImage: String
     public var onEditTap: (() -> Void)?
+
+    @State private var remoteImage: Image?
+    @State private var isLoadingRemoteImage: Bool = false
 
     /// 初始化用户头像视图
     /// - Parameters:
@@ -148,35 +248,61 @@ public struct NemoAvatarView: View {
         } else if let avatarUrl, !avatarUrl.isEmpty,
                   !NemoPresetAvatar.isPresetPath(avatarUrl),
                   let url = URL(string: avatarUrl) {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: size, height: size)
-                        .clipShape(Circle())
-                case .failure:
-                    fallbackInitialView
-                case .empty:
-                    Circle()
-                        .fill(Color.nemoTertiaryGroupedBackground)
-                        .frame(width: size, height: size)
-                        .overlay {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                @unknown default:
-                    fallbackInitialView
-                }
+            if let resolvedImage = remoteImage ?? NemoAvatarImageLoader.cachedImage(for: url) {
+                resolvedImage
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+            } else if isLoadingRemoteImage {
+                Circle()
+                    .fill(Color.nemoTertiaryGroupedBackground)
+                    .frame(width: size, height: size)
+                    .overlay {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+            } else {
+                fallbackInitialView
             }
         } else {
             fallbackInitialView
         }
     }
 
+    private var remoteAvatarTaskKey: String {
+        avatarUrl ?? ""
+    }
+
     public var body: some View {
-        ZStack(alignment: .bottomTrailing) {
+        avatarBody
+            .task(id: remoteAvatarTaskKey) {
+                guard let avatarUrl, !avatarUrl.isEmpty,
+                      !NemoPresetAvatar.isPresetPath(avatarUrl),
+                      let url = URL(string: avatarUrl) else {
+                    remoteImage = nil
+                    isLoadingRemoteImage = false
+                    return
+                }
+
+                if let cached = NemoAvatarImageLoader.cachedImage(for: url) {
+                    remoteImage = cached
+                    isLoadingRemoteImage = false
+                    return
+                }
+
+                remoteImage = nil
+                isLoadingRemoteImage = true
+                let loaded = await NemoAvatarImageLoader.loadImage(from: url)
+                guard !Task.isCancelled else { return }
+                remoteImage = loaded
+                isLoadingRemoteImage = false
+            }
+    }
+
+    @ViewBuilder
+    private var avatarBody: some View {
+        let baseContent = ZStack(alignment: .bottomTrailing) {
             avatarCore
                 .clipShape(Circle())
                 .overlay {
@@ -202,8 +328,13 @@ public struct NemoAvatarView: View {
             }
         }
         .contentShape(Circle())
-        .onTapGesture {
-            onEditTap?()
+
+        if let onEditTap {
+            baseContent.onTapGesture {
+                onEditTap()
+            }
+        } else {
+            baseContent
         }
     }
 }
